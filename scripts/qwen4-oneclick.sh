@@ -171,11 +171,11 @@ start_services() {
   [ "$waited" -gt 0 ] && printf "\r%-60s\r" " "
   echo -e "${GREEN}✔ LocalMaxxer engine ready on ${BRIDGE_URL}${RESET}"
 
-  # 3. Start Autonomous Agent UI v2.2 on 0.0.0.0:3990
+  # 3. Start Qwen 4 Studio v3.1 AUTO on 0.0.0.0:3990
   if ui_listening; then
-    echo -e "${GREEN}✔ Agent UI already running on port 3990${RESET}"
+    echo -e "${GREEN}✔ Qwen 4 Studio UI already running on port 3990${RESET}"
   else
-    echo -e "${CYAN}▶ Starting Autonomous Agent LAN UI (v2.2 AUTO)…${RESET}"
+    echo -e "${CYAN}▶ Starting Qwen 4 Studio v3.1 AUTO…${RESET}"
     : > "$UI_LOG"
     setsid nohup /usr/bin/python3 -u "$UI_SCRIPT" </dev/null >>"$UI_LOG" 2>&1 &
     local upid=$!
@@ -192,18 +192,7 @@ start_services() {
       sleep 1
       uwait=$((uwait + 1))
     done
-    echo -e "${GREEN}✔ Agent UI ready on port 3990${RESET}"
-  fi
-
-  # 4. Ensure local-llm-hub (port 11434) is running so dsh & artex auto-discover Qwen 4
-  if systemctl --user is-active --quiet local-llm-hub.service 2>/dev/null; then
-    echo -e "${GREEN}✔ dsh/artex hub (local-llm-hub) already active on 11434${RESET}"
-  elif ss -tln 2>/dev/null | grep -q ':11434 '; then
-    echo -e "${GREEN}✔ Port 11434 hub already listening${RESET}"
-  else
-    echo -e "${CYAN}▶ Starting local-llm-hub (11434) for dsh & artex…${RESET}"
-    systemctl --user start local-llm-hub.service 2>/dev/null || true
-    sleep 2
+    echo -e "${GREEN}✔ Qwen 4 Studio UI ready on port 3990${RESET}"
   fi
 }
 
@@ -249,7 +238,6 @@ PY
   echo -e "  ${CYAN}Desktop UI :${RESET} http://127.0.0.1:3990"
   echo -e "  ${CYAN}Phone LAN  :${RESET} http://${lan_ip}:3990"
   echo -e "  ${CYAN}API Bridge :${RESET} http://127.0.0.1:3982/v1"
-  echo -e "  ${CYAN}dsh/artex  :${RESET} http://127.0.0.1:11434/v1 ($(systemctl --user is-active local-llm-hub.service 2>/dev/null || echo 'down'))"
   echo -e "  Auto-Power : lmx-autoperf=${autoperf} | mode=${mode} | profile=${profile}"
   echo -e "  GPU Boost  : nvidia-powerd=${nvpd} | ${gpow:-?} / cap ${glim:-?}"
   echo -e "  Thermals   : CPU ${cputemp:-?} | Fans (cpu/gpu/mid) ${fans}"

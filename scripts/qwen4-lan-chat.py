@@ -1542,7 +1542,7 @@ HTML = r"""<!DOCTYPE html>
         <h2>Autonomous Multi-Agent Studio</h2>
         <p><b>No step limit (∞ Until Done).</b> Plans, delegates to specialist sub-agents, accepts live mid-task steering, compacts context automatically, and survives phone lock/sleep on your uncensored <b>Qwen 4</b>.</p>
         <div class="chips">
-          <button class="chip" data-p="Plan and run get_status, inspect all running services on ports 3982/3990/11434, verify health, and give a concise executive report.">Full system audit<span>Health, VRAM, thermals &amp; active ports</span></button>
+          <button class="chip" data-p="Plan and run get_status, inspect all running services on ports 3982/3990, verify health, and give a concise executive report.">Full system audit<span>Health, VRAM, thermals &amp; active ports</span></button>
           <button class="chip" data-p="Use spawn_parallel_agents with two specialists: (1) Disk & Memory Auditor checking free space and RAM/swap, (2) Network & Port Auditor checking listening ports. Combine their verified findings into a clean table.">Multi-agent team<span>Spawn parallel specialist auditors</span></button>
           <button class="chip" data-p="Create a working Python script health_check.py in the workspace, run it, verify exit code 0, and update your plan as each step finishes.">Build &amp; verify script<span>Write, run, test &amp; track progress</span></button>
           <button class="chip" data-p="Recall anything stored in agent memory and list the workspace directory.">Memory &amp; workspace<span>Inspect persistent notes &amp; files</span></button>

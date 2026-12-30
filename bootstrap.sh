@@ -2,7 +2,7 @@
 # bootstrap.sh — True single-command installer for Qwen 4 LocalMaxxer Harness
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Digi-Worm/qwen4-localmaxxer-harness/main/bootstrap.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/Digi-Worm/qwen4-localmaxxer-harness/main/bootstrap.sh | bash -s -- --model-dir ~/models --with-dsh --start
+#   curl -fsSL https://raw.githubusercontent.com/Digi-Worm/qwen4-localmaxxer-harness/main/bootstrap.sh | bash -s -- --model-dir ~/models --start
 set -euo pipefail
 
 REPO_URL="${QWEN4_HARNESS_REPO:-https://github.com/Digi-Worm/qwen4-localmaxxer-harness.git}"

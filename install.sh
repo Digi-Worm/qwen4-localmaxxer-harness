@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # install.sh — One-command installer for the Qwen 4 LocalMaxxer Harness
-# Installs:
+# Installs ONLY the fast Qwen 4 stack + updated GUI agent harness:
 #   1. Patched LocalMaxxer v0.3.0 Rust+Vulkan engine (~/.local/bin/lmx-engine)
-#   2. Hardened OpenAI bridge with tool_prep + priority preemption (~/scripts/lmx-openai-bridge.py, :3982)
-#   3. Local LLM Priority Hub for dsh/artex/Docker (~/scripts/local-llm-hub.py, :11434)
-#   4. Qwen 4 Studio v3.1 AUTO responsive mobile/laptop agent UI (~/scripts/qwen4-lan-chat.py, :3990)
-#   5. Automatic GPU Boost + Full-Throttle/Idle governor (optional, NVIDIA/ASUS Linux)
-#   6. One-click Desktop launchers (Start-Qwen4-Agent, OmniRoute-Control)
+#   2. OpenAI-compatible bridge with tool_prep + priority handling (~/scripts/lmx-openai-bridge.py, :3982)
+#   3. Qwen 4 Studio v3.1 AUTO responsive mobile/laptop agent UI (~/scripts/qwen4-lan-chat.py, :3990)
+#   4. Automatic GPU Boost + Full-Throttle/Idle governor (optional, NVIDIA/ASUS Linux)
+#   5. One-click Desktop launcher (Start-Qwen4-Agent)
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,7 +16,6 @@ WORKSPACE_DIR="${HOME_DIR}/agent-workspace"
 MODELS_ROOT="${HOME_DIR}/models/lmx-root"
 MODEL_SLOT="${MODELS_ROOT}/qwen4-35b-a3b/custom-uncensored-Q4_K_M"
 TURBO_SLOT="${MODELS_ROOT}/qwen4-35b-a3b/turbo"
-USER_SYSTEMD_DIR="${HOME_DIR}/.config/systemd/user"
 DESKTOP_DIR="${HOME_DIR}/Desktop"
 BUILD_ROOT="${HOME_DIR}/.local/share/qwen4-harness-build"
 LMX_TAG="v0.3.0"
@@ -25,7 +23,6 @@ LMX_TAG="v0.3.0"
 SKIP_BUILD=0
 SKIP_SUDO=0
 SKIP_DESKTOP=0
-WITH_DSH=0
 START_AFTER=0
 DRY_RUN=0
 UNINSTALL=0
@@ -59,10 +56,9 @@ Usage: ./install.sh [options]
 Options:
   --model-dir DIR    Directory containing your Qwen4 GGUF file(s) to symlink
   --turbo-dir DIR    Directory containing your DFlash2 turbo drafter files
-  --with-dsh         Copy tuned cordis.patch.yml (64K ctx) into ~/.dsh/profiles/
   --skip-build       Skip cloning & compiling LocalMaxxer Rust+Vulkan engine
   --skip-sudo        Skip apt/package installs, nvidia-powerd, and lmx-autoperf
-  --skip-desktop     Skip creating ~/Desktop/*.desktop launchers
+  --skip-desktop     Skip creating ~/Desktop/Start-Qwen4-Agent.desktop
   --start            Start Qwen 4 harness immediately after install completes
   --dry-run          Print actions without modifying the system
   --uninstall        Remove installed harness files/services (keeps models & workspace)
@@ -74,7 +70,6 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --model-dir)    MODEL_DIR="${2:-}"; shift 2 ;;
     --turbo-dir)    TURBO_DIR="${2:-}"; shift 2 ;;
-    --with-dsh)     WITH_DSH=1; shift ;;
     --skip-build)   SKIP_BUILD=1; shift ;;
     --skip-sudo)    SKIP_SUDO=1; shift ;;
     --skip-desktop) SKIP_DESKTOP=1; shift ;;
@@ -91,19 +86,15 @@ do_uninstall() {
   if [ -x "${SCRIPTS_DIR}/qwen4-oneclick.sh" ]; then
     run_cmd "${SCRIPTS_DIR}/qwen4-oneclick.sh" --stop || true
   fi
-  if command -v systemctl >/dev/null 2>&1; then
-    run_cmd systemctl --user disable --now local-llm-hub.service 2>/dev/null || true
-    if [ "$SKIP_SUDO" -eq 0 ] && [ -f /etc/systemd/system/lmx-autoperf.service ]; then
-      run_cmd sudo systemctl disable --now lmx-autoperf.service 2>/dev/null || true
-      run_cmd sudo rm -f /etc/systemd/system/lmx-autoperf.service /usr/local/bin/lmx-autoperf.sh
-      run_cmd sudo systemctl daemon-reload || true
-    fi
+  if command -v systemctl >/dev/null 2>&1 && [ "$SKIP_SUDO" -eq 0 ] && [ -f /etc/systemd/system/lmx-autoperf.service ]; then
+    run_cmd sudo systemctl disable --now lmx-autoperf.service 2>/dev/null || true
+    run_cmd sudo rm -f /etc/systemd/system/lmx-autoperf.service /usr/local/bin/lmx-autoperf.sh
+    run_cmd sudo systemctl daemon-reload || true
   fi
-  for f in lmx-openai-bridge.py local-llm-hub.py qwen4-lan-chat.py start-qwen4-localmaxxer.sh qwen4-oneclick.sh install-lmx-autoperf.sh enable-nvidia-powerd.sh omniroute-toggle.sh; do
+  for f in lmx-openai-bridge.py qwen4-lan-chat.py start-qwen4-localmaxxer.sh qwen4-oneclick.sh install-lmx-autoperf.sh enable-nvidia-powerd.sh; do
     run_cmd rm -f "${SCRIPTS_DIR}/${f}"
   done
-  run_cmd rm -f "${USER_SYSTEMD_DIR}/local-llm-hub.service" "${USER_SYSTEMD_DIR}/local-llm-hub.service.d/concurrency.conf"
-  run_cmd rm -f "${DESKTOP_DIR}/Start-Qwen4-Agent.desktop" "${DESKTOP_DIR}/OmniRoute-Control.desktop"
+  run_cmd rm -f "${DESKTOP_DIR}/Start-Qwen4-Agent.desktop"
   run_cmd rm -f "${BIN_DIR}/lmx-engine"
   ok "Uninstall complete. Your GGUF models, sessions, and workspace were untouched."
 }
@@ -246,7 +237,7 @@ build_localmaxxer() {
 }
 
 install_files() {
-  log "Installing harness scripts to ${SCRIPTS_DIR}…"
+  log "Installing Qwen 4 harness scripts to ${SCRIPTS_DIR}…"
   run_cmd mkdir -p "$SCRIPTS_DIR" "$WORKSPACE_DIR" "${MODELS_ROOT}/qwen4-35b-a3b" "${HOME_DIR}/.qwen4-studio/sessions" "$BIN_DIR"
 
   for f in "${REPO_DIR}/scripts/"*; do
@@ -256,33 +247,15 @@ install_files() {
   done
   ok "Copied harness scripts"
 
-  # Verify syntax quickly
   if [ "$DRY_RUN" -eq 0 ]; then
     python3 -m py_compile \
       "${SCRIPTS_DIR}/lmx-openai-bridge.py" \
-      "${SCRIPTS_DIR}/local-llm-hub.py" \
       "${SCRIPTS_DIR}/qwen4-lan-chat.py"
     for s in "${SCRIPTS_DIR}"/*.sh; do
       bash -n "$s"
     done
     ok "Syntax check passed (Python + Bash)"
   fi
-}
-
-install_systemd_user() {
-  if ! command -v systemctl >/dev/null 2>&1; then
-    warn "systemctl not found — skipping systemd user unit."
-    return 0
-  fi
-  log "Installing user service local-llm-hub.service (port 11434)…"
-  run_cmd mkdir -p "$USER_SYSTEMD_DIR" "${USER_SYSTEMD_DIR}/local-llm-hub.service.d"
-  run_cmd install -m 644 "${REPO_DIR}/configs/local-llm-hub.service" "${USER_SYSTEMD_DIR}/local-llm-hub.service"
-  run_cmd install -m 644 "${REPO_DIR}/configs/concurrency.conf" "${USER_SYSTEMD_DIR}/local-llm-hub.service.d/concurrency.conf"
-  if [ "$DRY_RUN" -eq 0 ]; then
-    systemctl --user daemon-reload 2>/dev/null || true
-    systemctl --user enable --now local-llm-hub.service 2>/dev/null || warn "Could not start user systemd service (is logind/DBus active?)."
-  fi
-  ok "Installed local-llm-hub.service"
 }
 
 install_autoperf() {
@@ -306,51 +279,29 @@ install_autoperf() {
   fi
 }
 
-install_dsh_patch() {
-  if [ "$WITH_DSH" -eq 0 ]; then
-    return 0
-  fi
-  log "Installing tuned dsh profile patch (64K context / 8K output / compaction)…"
-  for profile in web headless; do
-    local pdir="${HOME_DIR}/.dsh/profiles/${profile}"
-    run_cmd mkdir -p "$pdir"
-    if [ -f "${pdir}/cordis.patch.yml" ] && [ "$DRY_RUN" -eq 0 ]; then
-      cp "${pdir}/cordis.patch.yml" "${pdir}/cordis.patch.yml.bak.$(date +%s)"
-    fi
-    run_cmd install -m 644 "${REPO_DIR}/configs/dsh-cordis.patch.yml" "${pdir}/cordis.patch.yml"
-  done
-  ok "Installed dsh cordis.patch.yml (backups saved if previous files existed)"
-}
-
-install_desktop_launchers() {
+install_desktop_launcher() {
   if [ "$SKIP_DESKTOP" -eq 1 ]; then
-    warn "Skipping Desktop launchers (--skip-desktop)."
+    warn "Skipping Desktop launcher (--skip-desktop)."
     return 0
   fi
-  if [ ! -d "$DESKTOP_DIR" ]; then
-    run_cmd mkdir -p "$DESKTOP_DIR"
-  fi
-  log "Creating one-click Desktop launchers in ${DESKTOP_DIR}…"
-  for tmpl in "${REPO_DIR}/desktop/"*.desktop.tmpl; do
-    local out_name
-    out_name="$(basename "$tmpl" .tmpl)"
-    local out_path="${DESKTOP_DIR}/${out_name}"
-    if [ "$DRY_RUN" -eq 1 ]; then
-      echo "  [dry-run] write ${out_path}"
-    else
-      sed "s|__HOME__|${HOME_DIR}|g" "$tmpl" > "$out_path"
-      chmod 755 "$out_path"
-      if command -v gio >/dev/null 2>&1; then
-        gio set "$out_path" metadata::trusted true 2>/dev/null || true
-      fi
+  [ ! -d "$DESKTOP_DIR" ] && run_cmd mkdir -p "$DESKTOP_DIR"
+  local tmpl="${REPO_DIR}/desktop/Start-Qwen4-Agent.desktop.tmpl"
+  local out_path="${DESKTOP_DIR}/Start-Qwen4-Agent.desktop"
+  log "Creating one-click Desktop launcher in ${DESKTOP_DIR}…"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "  [dry-run] write ${out_path}"
+  else
+    sed "s|__HOME__|${HOME_DIR}|g" "$tmpl" > "$out_path"
+    chmod 755 "$out_path"
+    if command -v gio >/dev/null 2>&1; then
+      gio set "$out_path" metadata::trusted true 2>/dev/null || true
     fi
-  done
-  ok "Desktop launchers created (Start-Qwen4-Agent, OmniRoute-Control)"
+  fi
+  ok "Desktop launcher created (Start-Qwen4-Agent.desktop)"
 }
 
 link_models() {
   if [ -z "$MODEL_DIR" ]; then
-    # Auto-detect if user already has Qwen4 GGUFs under ~/models
     local found_gguf
     found_gguf="$(find "${HOME_DIR}/models" -maxdepth 3 -iname '*qwen4*.gguf' 2>/dev/null | head -1 || true)"
     if [ -n "$found_gguf" ] && [ ! -d "$MODEL_SLOT" ]; then
@@ -395,10 +346,8 @@ link_models() {
 install_system_deps
 build_localmaxxer
 install_files
-install_systemd_user
 install_autoperf
-install_dsh_patch
-install_desktop_launchers
+install_desktop_launcher
 link_models
 
 echo ""
@@ -408,7 +357,6 @@ echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━�
 echo -e "  ${CYAN}Start / Menu :${RESET} ${SCRIPTS_DIR}/qwen4-oneclick.sh  (or Desktop icon)"
 echo -e "  ${CYAN}Studio UI    :${RESET} http://127.0.0.1:3990  (LAN mobile/laptop)"
 echo -e "  ${CYAN}OpenAI API   :${RESET} http://127.0.0.1:3982/v1"
-echo -e "  ${CYAN}Priority Hub :${RESET} http://127.0.0.1:11434/v1  (dsh / artex / Docker)"
 echo -e "  ${CYAN}Uninstall    :${RESET} ${REPO_DIR}/install.sh --uninstall"
 echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
 
