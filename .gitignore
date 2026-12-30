@@ -1,0 +1,25 @@
+# Never commit large model weights or runtime artifacts
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+
+# Logs, caches, PIDs, backups
+__pycache__/
+*.py[cod]
+*.log
+*.pid
+*.bak
+*.tmp
+.DS_Store
+
+# Private local state, sessions, workspace data, secrets
+.env
+.env.*
+sessions/
+meeting-notes/
+agent-workspace/
+.qwen4-studio/
+target/
+lmx-tools/

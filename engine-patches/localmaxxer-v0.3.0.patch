@@ -1,0 +1,32 @@
+diff --git a/engine/src/gmodel.rs b/engine/src/gmodel.rs
+index a1e10bb..c0e1536 100644
+--- a/engine/src/gmodel.rs
++++ b/engine/src/gmodel.rs
+@@ -1432,7 +1432,7 @@ impl GpuModel {
+         let donorm = self.w.contains_key(&format!("blk.{l}.attn_q_norm.weight"));
+         let qn = self.w.get(&format!("blk.{l}.attn_q_norm.weight")).map(|w| w.qs).unwrap_or(qg.a);
+         let kn = self.w.get(&format!("blk.{l}.attn_k_norm.weight")).map(|w| w.qs).unwrap_or(kq.a);
+-        let win = if self.cpu.cfg.swa[l] { self.cpu.cfg.window } else { 0 };
++        let win = if self.cpu.cfg.swa.get(l).copied().unwrap_or(false) { self.cpu.cfg.window } else { 0 };
+         let sinks = self.w.get(&format!("blk.{l}.attn_sinks.weight")).map(|w| w.qs);
+         let p = Push::new()
+             .addr(qg.a)
+diff --git a/engine/src/runtime.rs b/engine/src/runtime.rs
+index 653d9a3..b6bdab6 100644
+--- a/engine/src/runtime.rs
++++ b/engine/src/runtime.rs
+@@ -3360,12 +3360,13 @@ impl<'a> Out<'a> {
+             if Some(t) == self.tc.1 {
+                 let s = std::mem::take(buf);
+                 self.call = None;
++                self.call_sent = 0;
+                 if self.lfm {
+                     self.calls.extend(parse_lfm_calls(&s));
+                 } else if let Some(c) = parse_call(&s) {
+                     self.calls.push(c);
+                 }
+-                ipc::send(&Json::obj().set("type", "tool_prep").set("id", self.id).set("state", "end").set("count", self.n - self.told));
++                ipc::send(&Json::obj().set("type", "tool_prep").set("id", self.id).set("state", "end").set("text", s.as_str()).set("count", self.n - self.told));
+                 return;
+             }
+             buf.push_str(&self.dec.push(self.tok, t));
