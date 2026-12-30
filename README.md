@@ -12,8 +12,7 @@ Complete, portable, one-command setup for running **uncensored Qwen 4 MoE GGUF**
   - Live mid-task steering (`Steer` button + `POST /api/agent/steer`)
   - Detached iPhone lock-safe SSE replay & persistent sessions
 - **Auto-Throttle Governor (`lmx-autoperf v2` + `nvidia-powerd`)** — automatically boosts to full performance/fans/Dynamic Boost when active and drops back to cool/balanced when idle (NVIDIA/ASUS Linux).
-- **Meeting Copilot (`:3995`)** — local meeting notes, Web Speech mic transcript, and talking-point generator using your `agy` Gemini subscription or local Qwen 4.
-- **One-click Desktop Launchers** — `Start-Qwen4-Agent`, `Meeting-Copilot`, and `OmniRoute-Control`.
+- **One-click Desktop Launchers** — `Start-Qwen4-Agent` and `OmniRoute-Control`.
 
 > **Note:** This repo contains only the harness, patches, installers, and UI. Large `.gguf` model weights (~36 GB) and any DFlash2 turbo drafter are **not** bundled — point `--model-dir` (or place them under `~/models/`) to keep your exact uncensored GGUF.
 
@@ -24,7 +23,6 @@ Complete, portable, one-command setup for running **uncensored Qwen 4 MoE GGUF**
 ```mermaid
 flowchart LR
   Phone["Phone / Laptop Browser"] --> UI["Qwen 4 Studio v3.1 (:3990)<br/>X-Priority: interactive"]
-  Meet["Meeting Copilot (:3995)"] --> Bridge
   DSH["dsh / artex / Docker"] --> Hub["Priority Hub (:11434)<br/>X-Priority: background"]
   UI --> Bridge["lmx-openai-bridge (:3982)<br/>Preemption + tool_prep"]
   Hub --> Bridge
@@ -98,7 +96,7 @@ Override any setting before running `~/scripts/start-qwen4-localmaxxer.sh`:
 
 ## Security & Repo Contents
 
-- `.gitignore` strictly excludes `*.gguf`, `*.bin`, `sessions/`, `meeting-notes/`, `agent-workspace/`, `.env`, logs, PIDs, and Rust build artifacts.
+- `.gitignore` strictly excludes `*.gguf`, `*.bin`, `sessions/`, `agent-workspace/`, `.env`, logs, PIDs, and Rust build artifacts.
 - Set `CHAT_PIN` if exposing port `3990` on an untrusted Wi-Fi network.
 - `qwen4-lan-chat.py` includes dangerous-command confirmation guards and blocks self-benchmarking against `127.0.0.1:3982/v1/chat/completions`.
 

@@ -5,15 +5,13 @@
 #   2. Hardened OpenAI bridge with tool_prep + priority preemption (~/scripts/lmx-openai-bridge.py, :3982)
 #   3. Local LLM Priority Hub for dsh/artex/Docker (~/scripts/local-llm-hub.py, :11434)
 #   4. Qwen 4 Studio v3.1 AUTO responsive mobile/laptop agent UI (~/scripts/qwen4-lan-chat.py, :3990)
-#   5. Meeting Copilot (~/meeting-copilot/, :3995)
-#   6. Automatic GPU Boost + Full-Throttle/Idle governor (optional, NVIDIA/ASUS Linux)
-#   7. One-click Desktop launchers (Start-Qwen4-Agent, Meeting-Copilot, OmniRoute-Control)
+#   5. Automatic GPU Boost + Full-Throttle/Idle governor (optional, NVIDIA/ASUS Linux)
+#   6. One-click Desktop launchers (Start-Qwen4-Agent, OmniRoute-Control)
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOME_DIR="${HOME}"
 SCRIPTS_DIR="${HOME_DIR}/scripts"
-COPILOT_DIR="${HOME_DIR}/meeting-copilot"
 BIN_DIR="${HOME_DIR}/.local/bin"
 WORKSPACE_DIR="${HOME_DIR}/agent-workspace"
 MODELS_ROOT="${HOME_DIR}/models/lmx-root"
@@ -104,9 +102,8 @@ do_uninstall() {
   for f in lmx-openai-bridge.py local-llm-hub.py qwen4-lan-chat.py start-qwen4-localmaxxer.sh qwen4-oneclick.sh install-lmx-autoperf.sh enable-nvidia-powerd.sh omniroute-toggle.sh; do
     run_cmd rm -f "${SCRIPTS_DIR}/${f}"
   done
-  run_cmd rm -rf "${COPILOT_DIR}"
   run_cmd rm -f "${USER_SYSTEMD_DIR}/local-llm-hub.service" "${USER_SYSTEMD_DIR}/local-llm-hub.service.d/concurrency.conf"
-  run_cmd rm -f "${DESKTOP_DIR}/Start-Qwen4-Agent.desktop" "${DESKTOP_DIR}/Meeting-Copilot.desktop" "${DESKTOP_DIR}/OmniRoute-Control.desktop"
+  run_cmd rm -f "${DESKTOP_DIR}/Start-Qwen4-Agent.desktop" "${DESKTOP_DIR}/OmniRoute-Control.desktop"
   run_cmd rm -f "${BIN_DIR}/lmx-engine"
   ok "Uninstall complete. Your GGUF models, sessions, and workspace were untouched."
 }
@@ -249,29 +246,23 @@ build_localmaxxer() {
 }
 
 install_files() {
-  log "Installing harness scripts to ${SCRIPTS_DIR} and Meeting Copilot to ${COPILOT_DIR}…"
-  run_cmd mkdir -p "$SCRIPTS_DIR" "$COPILOT_DIR" "$WORKSPACE_DIR" "${MODELS_ROOT}/qwen4-35b-a3b" "${HOME_DIR}/.qwen4-studio/sessions" "$BIN_DIR"
+  log "Installing harness scripts to ${SCRIPTS_DIR}…"
+  run_cmd mkdir -p "$SCRIPTS_DIR" "$WORKSPACE_DIR" "${MODELS_ROOT}/qwen4-35b-a3b" "${HOME_DIR}/.qwen4-studio/sessions" "$BIN_DIR"
 
   for f in "${REPO_DIR}/scripts/"*; do
     local base
     base="$(basename "$f")"
     run_cmd install -m 755 "$f" "${SCRIPTS_DIR}/${base}"
   done
-  for f in "${REPO_DIR}/meeting-copilot/"*; do
-    local base
-    base="$(basename "$f")"
-    run_cmd install -m 755 "$f" "${COPILOT_DIR}/${base}"
-  done
-  ok "Copied scripts and Meeting Copilot"
+  ok "Copied harness scripts"
 
   # Verify syntax quickly
   if [ "$DRY_RUN" -eq 0 ]; then
     python3 -m py_compile \
       "${SCRIPTS_DIR}/lmx-openai-bridge.py" \
       "${SCRIPTS_DIR}/local-llm-hub.py" \
-      "${SCRIPTS_DIR}/qwen4-lan-chat.py" \
-      "${COPILOT_DIR}/app.py"
-    for s in "${SCRIPTS_DIR}"/*.sh "${COPILOT_DIR}/start.sh"; do
+      "${SCRIPTS_DIR}/qwen4-lan-chat.py"
+    for s in "${SCRIPTS_DIR}"/*.sh; do
       bash -n "$s"
     done
     ok "Syntax check passed (Python + Bash)"
@@ -354,7 +345,7 @@ install_desktop_launchers() {
       fi
     fi
   done
-  ok "Desktop launchers created (Start-Qwen4-Agent, Meeting-Copilot, OmniRoute-Control)"
+  ok "Desktop launchers created (Start-Qwen4-Agent, OmniRoute-Control)"
 }
 
 link_models() {
@@ -418,7 +409,6 @@ echo -e "  ${CYAN}Start / Menu :${RESET} ${SCRIPTS_DIR}/qwen4-oneclick.sh  (or D
 echo -e "  ${CYAN}Studio UI    :${RESET} http://127.0.0.1:3990  (LAN mobile/laptop)"
 echo -e "  ${CYAN}OpenAI API   :${RESET} http://127.0.0.1:3982/v1"
 echo -e "  ${CYAN}Priority Hub :${RESET} http://127.0.0.1:11434/v1  (dsh / artex / Docker)"
-echo -e "  ${CYAN}Meeting App  :${RESET} ${COPILOT_DIR}/start.sh  (http://127.0.0.1:3995)"
 echo -e "  ${CYAN}Uninstall    :${RESET} ${REPO_DIR}/install.sh --uninstall"
 echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
 
