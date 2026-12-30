@@ -38,7 +38,13 @@ flowchart LR
 curl -fsSL https://raw.githubusercontent.com/Digi-Worm/qwen4-localmaxxer-harness/main/bootstrap.sh | bash
 ```
 
-With your Qwen 4 GGUF directory and immediate start:
+With automatic download of the exact uncensored Qwen 4 GGUF (`35.9 GiB`) + DFlash2 Turbo drafter (`754 MiB`, SHA256-verified) and immediate start:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Digi-Worm/qwen4-localmaxxer-harness/main/bootstrap.sh | bash -s -- --download-model --start
+```
+
+Or reuse existing GGUF files on disk:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Digi-Worm/qwen4-localmaxxer-harness/main/bootstrap.sh | bash -s -- --model-dir /path/to/your/ggufs --start
@@ -48,6 +54,8 @@ curl -fsSL https://raw.githubusercontent.com/Digi-Worm/qwen4-localmaxxer-harness
 
 | Flag | Description |
 | :--- | :--- |
+| `--download-model` | Download `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M` (`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`, `35.9 GiB`, resumable) + DFlash2 Turbo (`754 MiB`, SHA256-verified). |
+| `--download-turbo` | Download only the DFlash2 Turbo drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, `754 MiB`, SHA256-verified). |
 | `--model-dir DIR` | Symlink all `*.gguf` shards from `DIR` into `~/models/lmx-root/qwen4-35b-a3b/custom-uncensored-Q4_K_M/` (auto-scans `~/models` if omitted). |
 | `--turbo-dir DIR` | Symlink your DFlash2 turbo drafter folder to `.../turbo` (auto-detects `~/models/qwen4-turbo`). |
 | `--skip-build` | Skip cloning & compiling `lmx-engine` (if already built at `~/.local/bin/lmx-engine`). |

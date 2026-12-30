@@ -23,11 +23,24 @@ LMX_TAG="v0.3.0"
 SKIP_BUILD=0
 SKIP_SUDO=0
 SKIP_DESKTOP=0
+DOWNLOAD_MODEL=0
+DOWNLOAD_TURBO=0
 START_AFTER=0
 DRY_RUN=0
 UNINSTALL=0
 MODEL_DIR=""
 TURBO_DIR=""
+
+MODEL_HF_BASE="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main"
+MODEL_SHARDS=(
+  "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf:24496398624"
+  "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf:14080315584"
+)
+TURBO_HF_BASE="https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+TURBO_FILES=(
+  "config.json:2072:62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+  "model.safetensors:790326352:50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+)
 
 GREEN="\033[1;32m"
 CYAN="\033[1;36m"
@@ -56,6 +69,8 @@ Usage: ./install.sh [options]
 Options:
   --model-dir DIR    Directory containing your Qwen4 GGUF file(s) to symlink
   --turbo-dir DIR    Directory containing your DFlash2 turbo drafter files
+  --download-model   Download Qwen4-35B-A3B-Uncensored-AD-Q4_K_M (35.9 GiB) + DFlash2 turbo (754 MiB)
+  --download-turbo   Download only the DFlash2 turbo drafter (754 MiB, SHA256-verified)
   --skip-build       Skip cloning & compiling LocalMaxxer Rust+Vulkan engine
   --skip-sudo        Skip apt/package installs, nvidia-powerd, and lmx-autoperf
   --skip-desktop     Skip creating ~/Desktop/Start-Qwen4-Agent.desktop
@@ -68,9 +83,11 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --model-dir)    MODEL_DIR="${2:-}"; shift 2 ;;
-    --turbo-dir)    TURBO_DIR="${2:-}"; shift 2 ;;
-    --skip-build)   SKIP_BUILD=1; shift ;;
+    --model-dir)      MODEL_DIR="${2:-}"; shift 2 ;;
+    --turbo-dir)      TURBO_DIR="${2:-}"; shift 2 ;;
+    --download-model) DOWNLOAD_MODEL=1; DOWNLOAD_TURBO=1; shift ;;
+    --download-turbo) DOWNLOAD_TURBO=1; shift ;;
+    --skip-build)     SKIP_BUILD=1; shift ;;
     --skip-sudo)    SKIP_SUDO=1; shift ;;
     --skip-desktop) SKIP_DESKTOP=1; shift ;;
     --start)        START_AFTER=1; shift ;;
@@ -300,8 +317,75 @@ install_desktop_launcher() {
   ok "Desktop launcher created (Start-Qwen4-Agent.desktop)"
 }
 
+download_file() {
+  local url="$1" dest="$2" expected_bytes="${3:-0}" expected_sha="${4:-}"
+  local name
+  name="$(basename "$dest")"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "  [dry-run] curl -fL -C - --retry 5 -o ${dest} ${url}"
+    return 0
+  fi
+  if [ -f "$dest" ] && [ "$expected_bytes" -gt 0 ]; then
+    local cur_bytes
+    cur_bytes="$(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest" 2>/dev/null || echo 0)"
+    if [ "$cur_bytes" -eq "$expected_bytes" ]; then
+      ok "Already downloaded: ${name}"
+      return 0
+    fi
+  fi
+  log "Downloading ${name} (resumable)…"
+  curl -fL -C - --retry 5 --retry-delay 3 --progress-bar -o "$dest" "$url"
+  if [ "$expected_bytes" -gt 0 ]; then
+    local got_bytes
+    got_bytes="$(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest" 2>/dev/null || echo 0)"
+    if [ "$got_bytes" -ne "$expected_bytes" ]; then
+      err "Size mismatch for ${name}: expected ${expected_bytes}, got ${got_bytes}"
+      return 1
+    fi
+  fi
+  if [ -n "$expected_sha" ] && command -v sha256sum >/dev/null 2>&1; then
+    local got_sha
+    got_sha="$(sha256sum "$dest" | awk '{print $1}')"
+    if [ "$got_sha" != "$expected_sha" ]; then
+      err "SHA256 mismatch for ${name}"
+      return 1
+    fi
+  fi
+  ok "Verified: ${name}"
+}
+
+download_turbo() {
+  local tdest="${HOME_DIR}/models/qwen4-turbo"
+  run_cmd mkdir -p "$tdest"
+  local entry fname fbytes fsha
+  for entry in "${TURBO_FILES[@]}"; do
+    IFS=':' read -r fname fbytes fsha <<< "$entry"
+    download_file "${TURBO_HF_BASE}/${fname}" "${tdest}/${fname}" "$fbytes" "$fsha"
+  done
+  TURBO_DIR="$tdest"
+}
+
+download_qwen4_model() {
+  local mdest="${HOME_DIR}/models"
+  run_cmd mkdir -p "$mdest"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    local free_kb
+    free_kb="$(df -Pk "$mdest" | awk 'NR==2{print $4}')"
+    if [ "${free_kb:-0}" -lt 42000000 ]; then
+      err "Less than ~40 GiB free in ${mdest} (found $(( ${free_kb:-0} / 1048576 )) GiB). Free space or use --model-dir on a larger drive."
+      exit 1
+    fi
+  fi
+  local entry fname fbytes
+  for entry in "${MODEL_SHARDS[@]}"; do
+    IFS=':' read -r fname fbytes <<< "$entry"
+    download_file "${MODEL_HF_BASE}/${fname}" "${mdest}/${fname}" "$fbytes"
+  done
+  MODEL_DIR="$mdest"
+}
+
 link_models() {
-  if [ -z "$MODEL_DIR" ]; then
+  if [ -z "$MODEL_DIR" ] && [ "$DOWNLOAD_MODEL" -eq 0 ]; then
     local found_gguf
     found_gguf="$(find "${HOME_DIR}/models" -maxdepth 3 -iname '*qwen4*.gguf' 2>/dev/null | head -1 || true)"
     if [ -n "$found_gguf" ] && [ ! -d "$MODEL_SLOT" ]; then
@@ -310,26 +394,53 @@ link_models() {
     fi
   fi
 
+  local has_linked=0
+  if [ -d "$MODEL_SLOT" ] && [ -n "$(find "$MODEL_SLOT" -maxdepth 1 -iname '*.gguf' 2>/dev/null | head -1 || true)" ]; then
+    has_linked=1
+  fi
+
+  # Interactive opt-in prompt if no model is present yet
+  if [ "$DOWNLOAD_MODEL" -eq 0 ] && [ -z "$MODEL_DIR" ] && [ "$has_linked" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ -t 0 ]; then
+    echo ""
+    warn "No Qwen 4 GGUF model found yet."
+    read -rp "Download Qwen4-35B-A3B-Uncensored-AD-Q4_K_M (35.9 GiB) + DFlash2 Turbo (754 MiB) now? [y/N]: " ans
+    if [[ "${ans,,}" =~ ^y(es)?$ ]]; then
+      DOWNLOAD_MODEL=1
+      DOWNLOAD_TURBO=1
+    fi
+  fi
+
+  if [ "$DOWNLOAD_MODEL" -eq 1 ]; then
+    download_qwen4_model
+  fi
+  if [ "$DOWNLOAD_TURBO" -eq 1 ]; then
+    download_turbo
+  fi
+
   if [ -n "$MODEL_DIR" ]; then
-    if [ ! -d "$MODEL_DIR" ]; then
+    if [ ! -d "$MODEL_DIR" ] && [ "$DRY_RUN" -eq 0 ]; then
       err "--model-dir does not exist: ${MODEL_DIR}"
       exit 1
     fi
     run_cmd mkdir -p "$MODEL_SLOT"
     local count=0
-    while IFS= read -r -d '' f; do
-      run_cmd ln -sf "$f" "${MODEL_SLOT}/$(basename "$f")"
-      count=$((count + 1))
-    done < <(find "$MODEL_DIR" -maxdepth 1 -type f -iname '*.gguf' -print0)
-    if [ "$count" -gt 0 ]; then
-      ok "Linked ${count} GGUF shard(s) into ${MODEL_SLOT}"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "  [dry-run] ln -sf ${MODEL_DIR}/*.gguf ${MODEL_SLOT}/"
     else
-      warn "No *.gguf files found in ${MODEL_DIR}"
+      while IFS= read -r -d '' f; do
+        run_cmd ln -sf "$f" "${MODEL_SLOT}/$(basename "$f")"
+        count=$((count + 1))
+      done < <(find "$MODEL_DIR" -maxdepth 1 -iname '*.gguf' -print0)
+      if [ "$count" -gt 0 ]; then
+        ok "Linked ${count} GGUF shard(s) into ${MODEL_SLOT}"
+      else
+        warn "No *.gguf files found in ${MODEL_DIR}"
+      fi
     fi
-  elif [ ! -d "$MODEL_SLOT" ]; then
-    warn "No Qwen 4 GGUF model linked yet. To link yours later:"
-    echo "    mkdir -p ${MODEL_SLOT}"
-    echo "    ln -sf /path/to/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M*.gguf ${MODEL_SLOT}/"
+  elif [ "$has_linked" -eq 0 ]; then
+    warn "No Qwen 4 GGUF model linked yet. Re-run with --download-model or link manually:"
+    echo "    ${REPO_DIR}/install.sh --download-model --skip-build --skip-sudo"
+    echo "    # OR: ln -sf /path/to/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M*.gguf ${MODEL_SLOT}/"
   else
     ok "Existing model slot preserved at ${MODEL_SLOT}"
   fi
@@ -337,7 +448,7 @@ link_models() {
   if [ -z "$TURBO_DIR" ] && [ -d "${HOME_DIR}/models/qwen4-turbo" ]; then
     TURBO_DIR="${HOME_DIR}/models/qwen4-turbo"
   fi
-  if [ -n "$TURBO_DIR" ] && [ -d "$TURBO_DIR" ]; then
+  if [ -n "$TURBO_DIR" ] && ( [ -d "$TURBO_DIR" ] || [ "$DRY_RUN" -eq 1 ] ); then
     run_cmd ln -sfn "$TURBO_DIR" "$TURBO_SLOT"
     ok "Linked turbo drafter: ${TURBO_SLOT} -> ${TURBO_DIR}"
   fi
