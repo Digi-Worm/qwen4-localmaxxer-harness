@@ -1336,7 +1336,7 @@ HTML = r"""<!DOCTYPE html>
   /* ── SHELL & GLASS SIDEBAR (Layer 3) ── */
   .shell {
     display: flex; height: 100dvh; width: 100%; max-width: 100vw;
-    position: relative; z-index: 2; overflow: hidden;
+    position: relative; overflow: hidden;
   }
   .sidebar {
     width: 274px;
@@ -1345,7 +1345,7 @@ HTML = r"""<!DOCTYPE html>
     -webkit-backdrop-filter: blur(24px) saturate(155%);
     border-right: 1px solid var(--glass-edge);
     box-shadow: 6px 0 32px rgba(0, 0, 0, 0.28), var(--glass-spec-soft);
-    display: flex; flex-direction: column; flex-shrink: 0; z-index: 45;
+    display: flex; flex-direction: column; flex-shrink: 0; z-index: 10;
     padding-top: env(safe-area-inset-top);
     padding-bottom: env(safe-area-inset-bottom);
     padding-left: env(safe-area-inset-left);
@@ -1379,7 +1379,7 @@ HTML = r"""<!DOCTYPE html>
 
   .main-wrap {
     flex: 1; display: flex; flex-direction: column; min-width: 0; max-width: 100%;
-    height: 100dvh; overflow: hidden; position: relative;
+    height: 100dvh; overflow: hidden; position: relative; z-index: 2;
   }
   header {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -1831,9 +1831,12 @@ HTML = r"""<!DOCTYPE html>
   @media (max-width: 860px) {
     .mob-only { display: inline-flex; }
     .sidebar {
-      position: fixed; top: 0; left: -292px; width: min(282px, 84vw); height: 100dvh;
+      position: fixed; top: 0; left: -292px; width: min(286px, 84vw); height: 100dvh;
+      z-index: 55;
+      background: rgba(11, 17, 30, 0.88);
+      backdrop-filter: blur(28px) saturate(175%); -webkit-backdrop-filter: blur(28px) saturate(175%);
       transition: left .22s cubic-bezier(.22,1,.36,1);
-      box-shadow: 14px 0 46px rgba(0,0,0,0.52);
+      box-shadow: 14px 0 46px rgba(0,0,0,0.58), inset -1px 0 0 rgba(255,255,255,0.12);
     }
     .sidebar.open { left: 0; }
     .hw-chip { display: none; }
@@ -1881,7 +1884,10 @@ HTML = r"""<!DOCTYPE html>
   <aside class="sidebar" id="sidebar">
     <div class="sb-hdr">
       <div class="sb-title">⚡ Qwen 4 Studio <span class="ver">v4.1</span></div>
-      <button class="icon-btn primary" id="newBtnSide">+ New</button>
+      <div style="display:flex;gap:5px;align-items:center">
+        <button class="icon-btn primary" id="newBtnSide">+ New</button>
+        <button class="icon-btn mob-only" id="sbCloseBtn" aria-label="Close">✕</button>
+      </div>
     </div>
     <div class="sb-list" id="sessList"></div>
     <div class="sb-foot">
@@ -2257,7 +2263,13 @@ function closeOverlays() {
 }
 document.getElementById('drawerClose').onclick = closeOverlays;
 drawerBg.onclick = closeOverlays;
-document.getElementById('menuBtn').onclick = () => { sidebar.classList.toggle('open'); drawerBg.classList.toggle('open'); };
+document.getElementById('sbCloseBtn').onclick = closeOverlays;
+document.getElementById('menuBtn').onclick = () => {
+  const willOpen = !sidebar.classList.contains('open');
+  drawer.classList.remove('open');
+  sidebar.classList.toggle('open', willOpen);
+  drawerBg.classList.toggle('open', willOpen);
+};
 
 async function refreshSessions() {
   try {
@@ -2289,9 +2301,11 @@ window.loadSession = async function(id) {
   if (state.busy) await cancelActive();
   try {
     const r = await fetch(`/api/sessions/get?id=${encodeURIComponent(id)}`, { headers: state.pin ? { 'X-Pin': state.pin } : {}, cache: 'no-store' });
-    if (!r.ok) return;
+    if (!r.ok) { toast('Could not load session'); return; }
     const d = await r.json();
     state.sessionId = d.id; state.sessionTitle = d.title || 'Session';
+    state.runId = null; state.lastIdx = -1; state.lastCompletedRunId = null;
+    updateHud('');
     state.messages = Array.isArray(d.messages) ? d.messages : [];
     if (d.workspace && [...wsSel.options].some(o => o.value === d.workspace)) wsSel.value = d.workspace;
     chatEl.innerHTML = '';
@@ -2304,8 +2318,9 @@ window.loadSession = async function(id) {
         w.appendChild(b); chatEl.appendChild(w);
       }
     }
-    scrollBottom(); closeOverlays(); refreshSessions();
-  } catch {}
+    scrollBottom(true); closeOverlays(); refreshSessions();
+    toast(`Loaded: ${state.sessionTitle}`);
+  } catch (e) { toast('Session load failed: ' + e.message); }
 };
 window.deleteSession = async function(id) {
   await fetch('/api/sessions/delete', { method: 'POST', headers: headers(), body: JSON.stringify({ id }) });
