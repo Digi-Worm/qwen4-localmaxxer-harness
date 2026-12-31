@@ -1225,6 +1225,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#05080f">
@@ -1831,14 +1832,16 @@ HTML = r"""<!DOCTYPE html>
   @media (max-width: 860px) {
     .mob-only { display: inline-flex; }
     .sidebar {
-      position: fixed; top: 0; left: -292px; width: min(286px, 84vw); height: 100dvh;
+      position: fixed; top: 0; left: 0; width: min(286px, 84vw); height: 100dvh;
       z-index: 55;
-      background: rgba(11, 17, 30, 0.88);
+      transform: translateX(-105%);
+      background: rgba(11, 17, 30, 0.90);
       backdrop-filter: blur(28px) saturate(175%); -webkit-backdrop-filter: blur(28px) saturate(175%);
-      transition: left .22s cubic-bezier(.22,1,.36,1);
+      transition: transform .22s cubic-bezier(.22,1,.36,1);
       box-shadow: 14px 0 46px rgba(0,0,0,0.58), inset -1px 0 0 rgba(255,255,255,0.12);
+      will-change: transform;
     }
-    .sidebar.open { left: 0; }
+    .sidebar.open { transform: translateX(0); }
     .hw-chip { display: none; }
     main { padding: 12px max(10px, env(safe-area-inset-right)) 18px max(10px, env(safe-area-inset-left)); gap: 10px; }
     .msg.user .bubble { max-width: 88%; }
