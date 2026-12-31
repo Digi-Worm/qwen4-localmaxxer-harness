@@ -1,17 +1,17 @@
 # Qwen 4 LocalMaxxer Harness
 
-Minimal, portable, one-command setup for the **fastest local uncensored Qwen 4 MoE** stack plus the **Qwen 4 Studio v3.1 AUTO** responsive mobile/laptop autonomous GUI harness.
+Minimal, portable, one-command setup for the **fastest local uncensored Qwen 4 MoE** stack plus the **Qwen 4 Studio v4.0** responsive mobile/laptop autonomous GUI harness.
 
 Includes **only** the Qwen 4 engine, auto-throttle governor, OpenAI bridge, Studio GUI, and one-click launcher — nothing extra.
 
 - **Patched LocalMaxxer `v0.3.0` (Rust + Vulkan + DFlash2 Turbo)** — keeps hot MoE experts in VRAM (`1,655 / 10,240` on 8 GB RTX 4070 with `LMX_MARGIN_MB=200`, `LMX_CTX=65536`) and runs cold experts in parallel on CPU/RAM, plus fixes for SWA bounds and native `<tool_call>` / `tool_prep` events.
 - **OpenAI-compatible Bridge (`:3982`)** — full `tools` / `tool_calls` translation, `X-Priority: interactive` preemption, 30s KV-cache cooldown, and background `max_tokens` cap.
-- **Qwen 4 Studio v3.1 AUTO (`:3990`)** — Claude-style responsive **mobile + laptop** autonomous multi-agent UI:
-  - Unlimited `∞ Until Done` execution loop (with safety cap & 3× loop detector)
-  - Rolling auto-compaction (`65K` char threshold)
-  - 17 tools including `update_plan`, `delegate_subtask`, `spawn_parallel_agents`, `memory_save/recall`, background tasks, file explorer
-  - Live mid-task steering (`Steer` button + `POST /api/agent/steer`)
-  - Detached iPhone lock-safe SSE replay & persistent sessions
+- **Qwen 4 Studio v4.0 (`:3990`)** — Claude-style responsive **mobile + laptop** autonomous multi-agent UI:
+  - **True indefinite loop (`∞ Until Verified`)** — zero 200-step cap; never stops prematurely on announced actions (`"Let me..."`) or unfinished plan steps
+  - **Completion Gate + Independent QA Critic** (`finish_task` tool + `Auto-Verify` toggle) — verifies real tool evidence before marking complete
+  - **Dynamic N-Agent Orchestrator** (`spawn_parallel_agents` + `delegate_subtask`, no fixed cap on N, depth-2 nesting, live Agent Team Tree widget, `Auto-Team` toggle)
+  - **Collapsible `⚙ Params` panel** — `Temperature`, `Top-P`, `Repeat Penalty`, `Think` (`Off`/`Low`/`Medium`/`High`), `Max tok` (up to `16384`), custom system instructions
+  - Rolling auto-compaction (`65K` char threshold), 18 tools, live mid-task steering (`Steer` button), one-tap `▶ Continue`, detached iPhone lock-safe SSE replay & persistent sessions
 - **Auto-Throttle Governor (`lmx-autoperf v2` + `nvidia-powerd`)** — automatically boosts to full performance/fans/Dynamic Boost when active and drops back to cool/balanced when idle (NVIDIA/ASUS Linux).
 - **One-click Desktop Launcher** — `Start-Qwen4-Agent.desktop`.
 
@@ -23,7 +23,7 @@ Includes **only** the Qwen 4 engine, auto-throttle governor, OpenAI bridge, Stud
 
 ```mermaid
 flowchart LR
-  Phone["Phone / Laptop Browser"] --> UI["Qwen 4 Studio v3.1 (:3990)<br/>X-Priority: interactive"]
+  Phone["Phone / Laptop Browser"] --> UI["Qwen 4 Studio v4.0 (:3990)<br/>X-Priority: interactive"]
   UI --> Bridge["lmx-openai-bridge (:3982)<br/>tool_prep + preemption"]
   Bridge --> Engine["Patched LocalMaxxer v0.3.0<br/>Rust + Vulkan + DFlash2"]
   Perf["lmx-autoperf v2 + nvidia-powerd"] -.->|"monitors /slots & /api/health"| Engine

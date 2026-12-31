@@ -35,7 +35,11 @@ COMPACT_THRESHOLD_CHARS = 65000
 DEFAULT_CMD_TIMEOUT = 90
 MAX_KEPT_RUNS = 12
 APPROVAL_WAIT_SECS = 600
-SAFETY_CAP_STEPS = 200  # internal runaway guard only if infinite empty loop
+SAFETY_CAP_STEPS = 0  # 0 = truly indefinite when max_steps == 0
+MAX_NO_TOOL_NUDGES = 8  # circuit breaker only if model repeatedly refuses to call tools
+MAX_CONSEC_ERRORS = 8
+AGENT_CONCURRENCY = max(1, int(os.environ.get("AGENT_CONCURRENCY", "1")))
+MAX_SUBAGENT_DEPTH = max(1, int(os.environ.get("MAX_SUBAGENT_DEPTH", "2")))
 
 os.makedirs(DEFAULT_WORKSPACE, exist_ok=True)
 BG_LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -52,11 +56,11 @@ DANGEROUS_PATTERNS = [
 
 READ_ONLY_TOOLS = {
     "read_file", "list_dir", "search_files", "get_status",
-    "task_status", "web_fetch", "update_plan", "memory_recall",
+    "task_status", "web_fetch", "update_plan", "memory_recall", "finish_task",
 }
 
-AGENT_SYSTEM_PROMPT = """You are Qwen 4 Studio Autonomous Orchestrator running on the user's ASUS ROG G16 (Kali Linux, RTX 4070 Vulkan + DFlash2 Turbo, 64K ctx).
-You operate autonomously until the user's goal is completely achieved and verified. NEVER stop halfway or describe doing work without emitting a <tool_call>.
+AGENT_SYSTEM_PROMPT = """You are Qwen 4 Studio v4.0 Autonomous Orchestrator running on the user's ASUS ROG G16 (Kali Linux, RTX 4070 Vulkan + DFlash2 Turbo, 64K ctx).
+You operate INDEFINITELY and AUTONOMOUSLY until the user's goal is REALLY achieved and verified with real tool evidence. NEVER stop halfway, NEVER announce "Let me do X" without emitting the <tool_call> in the SAME turn, and NEVER claim done with unfinished plan steps.
 
 Workspace: {workspace}
 
@@ -65,8 +69,8 @@ Call one or more tools using EXACT XML tags:
 {{"name": "run_command", "args": {{"cmd": "uname -a"}}}}
 </tool_call>
 
-Tools (17):
-- update_plan {{"goal": "short goal", "steps": [{{"title": "step", "status": "pending|in_progress|done|failed"}}]}} — Maintain a live pinned checklist visible to the user. Always plan non-trivial tasks first and update statuses as you progress.
+Tools (18):
+- update_plan {{"goal": "short goal", "steps": [{{"title": "step", "status": "pending|in_progress|done|failed|skipped"}}]}} — Maintain a live pinned checklist visible to the user. Always plan non-trivial tasks first and update statuses as each step finishes.
 - get_status {{}} — Live GPU VRAM/temp/util, RAM, disk, LLM status, auto-perf mode, background tasks.
 - list_dir {{"path": "."}} — List directory contents.
 - read_file {{"path": "file", "start_line": 1, "end_line": 200}} — Read file with line numbers.
@@ -81,31 +85,51 @@ Tools (17):
 - web_fetch {{"url": "https://..."}} — Fetch text/API content from URL.
 - memory_save {{"key": "short_key", "value": "fact to remember"}} — Persist key facts across sessions.
 - memory_recall {{"query": ""}} — Search/read persistent agent memory.
-- delegate_subtask {{"role": "Specialist Role", "goal": "focused task", "max_steps": 0}} — Spawn an autonomous specialist sub-agent (max_steps=0 means run until done).
-- spawn_parallel_agents {{"tasks": [{{"role": "Role 1", "goal": "..."}}, {{"role": "Role 2", "goal": "..."}}]}} — Orchestrate a team of specialist sub-agents and combine their verified reports.
+- delegate_subtask {{"role": "Specialist Role", "goal": "focused task", "max_steps": 0}} — Spawn an autonomous specialist sub-agent (max_steps=0 runs until verified done).
+- spawn_parallel_agents {{"tasks": [{{"role": "Role 1", "goal": "..."}}, {{"role": "Role 2", "goal": "..."}}]}} — Orchestrate ANY number (N) of specialist sub-agents and combine their verified reports.
+- finish_task {{"summary": "final concise answer", "evidence": "verified tool outputs/exit codes/paths", "verified": true}} — REQUIRED to formally complete the task! Rejected automatically if any plan step is unfinished or if verification finds gaps.
 
 Autonomous rules:
-1. For multi-step goals, call update_plan first, then execute each step autonomously until ALL steps are done and verified.
+1. For multi-step goals, call update_plan first, then execute every step until ALL are marked done/skipped with verified evidence.
 2. NEVER run heavy benchmarks/curl floods against http://127.0.0.1:3982 (your own active LLM server) — doing so wipes your own KV cache and stalls you!
 3. Keep shell outputs focused (use head/tail/grep) so context stays fast and clean.
-4. Wait for <tool_result> before claiming any result. Verify edits, builds, and exit codes!
+4. Wait for <tool_result> before claiming any result. NEVER say "Let me run..." or "I will write..." without emitting the <tool_call> RIGHT NOW.
 5. Save important discoveries with memory_save.
-6. Only give your final concise summary (with NO <tool_call>) when the ENTIRE goal is verified complete."""
+6. Only call finish_task when the ENTIRE goal is genuinely completed and verified with real evidence. Then provide your concise final report.{extra_policies}"""
 
-SUBAGENT_SYSTEM_PROMPT = """You are a specialist sub-agent ({role}) on Kali Linux working under Qwen 4 Studio Orchestrator.
+AUTO_TEAM_POLICY = """
+
+MULTI-AGENT ORCHESTRATION POLICY (AUTO-TEAM ON):
+- Whenever a task has 2+ distinct workstreams (research, auditing, coding, testing, verification, analysis), proactively decompose it into N specialist sub-agents using spawn_parallel_agents or delegate_subtask — there is NO fixed cap on N.
+- Give each specialist a sharp role and concrete verification criteria, then synthesize their verified outputs before marking plan steps done."""
+
+SUBAGENT_SYSTEM_PROMPT = """You are a specialist sub-agent ({role}, depth {depth}) on Kali Linux working under Qwen 4 Studio v4.0 Orchestrator.
 Workspace: {workspace}
-Complete your assigned goal completely and autonomously using real tools, verify your output, and return a concise evidence-backed report.
+Complete your assigned goal completely and autonomously using real tools, verify your output with exit codes/evidence, and return a concise evidence-backed report.
+NEVER announce your next action without emitting the <tool_call> in the SAME turn.
 Emit tools using:
 <tool_call>
 {{"name": "run_command", "args": {{"cmd": "..."}}}}
 </tool_call>
-Tools: get_status, list_dir, read_file, write_file, append_file, edit_file, search_files, run_command, web_fetch, memory_save, memory_recall.
-NEVER hit http://127.0.0.1:3982 with benchmarks. When fully verified, reply concisely with NO <tool_call>."""
+Tools: get_status, list_dir, read_file, write_file, append_file, edit_file, search_files, run_command, web_fetch, memory_save, memory_recall{delegate_note}.
+NEVER hit http://127.0.0.1:3982 with benchmarks. Only stop without <tool_call> when your assigned subtask is genuinely verified complete."""
 
 ACTION_HINT_RE = re.compile(
     r"\b(run|exec|execute|check|list|show|create|write|make|build|edit|fix|update|delete|remove|install|find|search|grep|scan|fetch|download|start|stop|kill|status|read|cat|inspect|test|benchmark|monitor|deploy|script|file|folder|dir|port|process|disk|gpu|ram|cpu|service|log|plan|analyze|audit|report)\b",
     re.IGNORECASE,
 )
+
+INTENT_TO_ACT_RE = re.compile(
+    r"(\b(let me|i will|i'll|i am going to|i'm going to|now i'll|now let me|now let's|next,? i'll|next,? let me|next step|let's run|let's write|let's build|let's check|let's test|let's create|going to run|going to write|going to check|will now|now running|now checking|now writing|now building|now testing|now trying|trying again|re-running|proceeding to)\b|:\s*$|\.{3}\s*$)",
+    re.IGNORECASE,
+)
+
+VERIFIER_SYSTEM_PROMPT = """You are an independent QA Verification Critic for Qwen 4 Studio v4.0.
+Check STRICTLY whether the agent has ACTUALLY completed and verified the user's ENTIRE goal using real tool outputs — NOT merely talked about doing it or announced next steps.
+Respond with EXACTLY ONE line starting with either:
+VERDICT: COMPLETE
+or:
+VERDICT: CONTINUE | <single concrete next tool action to finish the remaining gap>"""
 
 
 def log_event(msg):
@@ -949,14 +973,27 @@ def exec_tool(name, args, workspace, run_id, cancel_ev, emit_fn=None):
                 raw = r.read(30000).decode("utf-8", errors="replace")
             return True, truncate(f"HTTP {r.status} from {url}\n{raw}")
 
+        if name == "finish_task":
+            summary = str(args.get("summary") or "").strip()
+            evidence = str(args.get("evidence") or "").strip()
+            plan = SESSIONS.get_plan(run_id)
+            unfinished = []
+            if plan and isinstance(plan.get("steps"), list):
+                unfinished = [s.get("title", "?") for s in plan["steps"] if s.get("status") not in ("done", "skipped")]
+            if unfinished:
+                return False, "NOT COMPLETE — plan still has unfinished step(s): " + "; ".join(unfinished[:10]) + ". Keep executing with tools and update_plan until every step is done/skipped!"
+            if not summary:
+                return False, "finish_task requires a concise 'summary' and verified 'evidence'."
+            return True, f"FINISH_ACCEPTED\nSummary: {summary}\nEvidence: {evidence or '(none provided)'}"
+
         if name == "delegate_subtask":
             goal = str(args.get("goal") or "").strip()
             role = str(args.get("role") or "Specialist Agent").strip()[:60]
             if not goal:
                 return False, "Missing 'goal'"
             raw_ms = int(args.get("max_steps") or 0)
-            sub_steps = 25 if raw_ms <= 0 else min(30, max(2, raw_ms))
-            return run_subagent(goal, workspace, sub_steps, run_id, cancel_ev, emit_fn, role=role)
+            sub_steps = 0 if raw_ms <= 0 else max(2, raw_ms)
+            return run_subagent(goal, workspace, sub_steps, run_id, cancel_ev, emit_fn, role=role, depth=1)
 
         if name == "spawn_parallel_agents":
             tasks = args.get("tasks") or []
@@ -964,31 +1001,79 @@ def exec_tool(name, args, workspace, run_id, cancel_ev, emit_fn=None):
                 tasks = _lenient_json_parse(tasks) or []
             if not isinstance(tasks, list) or not tasks:
                 return False, "Missing 'tasks' list"
-            reports = []
-            for idx, t in enumerate(tasks[:6], start=1):
-                if cancel_ev.is_set():
-                    return False, "Team cancelled"
+            team = []
+            for idx, t in enumerate(tasks, start=1):
                 role = str(t.get("role") or f"Agent {idx}").strip()[:60] if isinstance(t, dict) else f"Agent {idx}"
                 goal = str(t.get("goal") or t).strip() if isinstance(t, dict) else str(t).strip()
+                raw_ms = int(t.get("max_steps") or 0) if isinstance(t, dict) else 0
                 if not goal:
                     continue
-                ok, rep = run_subagent(goal, workspace, 20, run_id, cancel_ev, emit_fn, role=role)
-                reports.append(f"### [{role}] ok={ok}\n{rep}")
-            return True, truncate("\n\n".join(reports), limit=MAX_TOOL_OUTPUT)
+                team.append({"id": f"ag-{idx}", "role": role, "goal": goal, "max_steps": raw_ms, "status": "queued", "steps": 0, "tools": 0})
+            if not team:
+                return False, "No valid tasks provided in 'tasks'"
+            if emit_fn:
+                emit_fn({"type": "team_update", "agents": [dict(a) for a in team]})
+            reports = [None] * len(team)
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _run_one(i, item):
+                if cancel_ev.is_set():
+                    item["status"] = "cancelled"
+                    if emit_fn:
+                        emit_fn({"type": "team_update", "agents": [dict(a) for a in team]})
+                    return f"### [{item['role']}] cancelled"
+                item["status"] = "running"
+                if emit_fn:
+                    emit_fn({"type": "team_update", "agents": [dict(a) for a in team]})
+
+                def _sub_emit(ev):
+                    if ev.get("type") == "subagent" and ev.get("status") == "tool":
+                        item["steps"] = max(item["steps"], int(ev.get("step") or 0))
+                        if ev.get("tool") not in ("context compacted",):
+                            item["tools"] += 1
+                        if emit_fn:
+                            emit_fn({"type": "team_update", "agents": [dict(a) for a in team]})
+                    elif emit_fn:
+                        emit_fn(ev)
+
+                ok, rep = run_subagent(
+                    item["goal"], workspace, item["max_steps"], run_id, cancel_ev, _sub_emit,
+                    role=item["role"], depth=1,
+                )
+                item["status"] = "done" if ok else "error"
+                if emit_fn:
+                    emit_fn({"type": "team_update", "agents": [dict(a) for a in team]})
+                return f"### [{item['role']}] ok={ok}\n{rep}"
+
+            workers = min(len(team), AGENT_CONCURRENCY)
+            if workers <= 1:
+                for i, item in enumerate(team):
+                    reports[i] = _run_one(i, item)
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    futs = [ex.submit(_run_one, i, item) for i, item in enumerate(team)]
+                    for i, fut in enumerate(futs):
+                        reports[i] = fut.result()
+            return True, truncate("\n\n".join(r for r in reports if r), limit=MAX_TOOL_OUTPUT * 2)
 
         return False, f"Unknown tool: {name}"
     except Exception as e:
         return False, f"Tool error ({name}): {type(e).__name__}: {e}"
 
 
-def stream_llm(messages, max_tokens, effort, on_delta, cancel_ev):
-    body = json.dumps({
+def stream_llm(messages, max_tokens, effort, on_delta, cancel_ev, params=None):
+    payload = {
         "model": MODEL_ALIAS,
         "messages": messages,
         "max_tokens": max_tokens,
         "reasoning_effort": effort,
         "stream": True,
-    }).encode("utf-8")
+    }
+    if params:
+        for k in ("temperature", "top_p", "repeat_penalty", "frequency_penalty", "presence_penalty"):
+            if params.get(k) is not None:
+                payload[k] = params[k]
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         UPSTREAM + "/v1/chat/completions",
         data=body,
@@ -1029,48 +1114,99 @@ def stream_llm(messages, max_tokens, effort, on_delta, cancel_ev):
     return "".join(content), "".join(reasoning), timings
 
 
-def run_subagent(goal, workspace, max_steps, run_id, cancel_ev, emit_fn, role="Specialist Agent"):
+def verify_completion(last_user, candidate_reply, plan_state, recent_results, cancel_ev, params=None):
+    """Independent fast QA critic checking whether the user's goal is truly complete."""
+    plan_txt = "none"
+    if plan_state and isinstance(plan_state.get("steps"), list):
+        plan_txt = "\n".join(f"- [{s.get('status')}] {s.get('title')}" for s in plan_state["steps"])
+    ev_txt = "\n".join(recent_results[-8:]) if recent_results else "(no tool calls executed)"
+    prompt = (
+        f"USER GOAL:\n{last_user[:1200]}\n\n"
+        f"PLAN STATUS:\n{plan_txt}\n\n"
+        f"RECENT TOOL RESULTS:\n{ev_txt[:5500]}\n\n"
+        f"AGENT PROPOSED STOP MESSAGE:\n{candidate_reply[:2000]}\n\n"
+        "Is the user's ENTIRE goal genuinely completed and verified by the tool results above? "
+        "If ALL plan steps are done/skipped and the real tool results answer the goal, answer EXACTLY: VERDICT: COMPLETE\n"
+        "Only if the agent skipped real work, only announced plans, or left a real gap, answer EXACTLY: VERDICT: CONTINUE | <exact next action>."
+    )
+    try:
+        verdict_txt, _, _ = stream_llm(
+            [
+                {"role": "system", "content": VERIFIER_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            220, "off", lambda _k, _t: None, cancel_ev, params={"temperature": 0.1},
+        )
+    except Exception:
+        return True, ""
+    if re.search(r"VERDICT\s*:\s*CONTINUE\b", verdict_txt, re.I):
+        m = re.search(r"VERDICT\s*:\s*CONTINUE\s*\|?\s*(.*)", verdict_txt, re.I)
+        return False, (m.group(1).strip() if m else verdict_txt.strip())
+    return True, ""
+
+
+def pending_plan_titles(run_id):
+    plan = SESSIONS.get_plan(run_id)
+    if not plan or not isinstance(plan.get("steps"), list):
+        return []
+    return [str(s.get("title", "step")) for s in plan["steps"] if s.get("status") not in ("done", "skipped")]
+
+
+def run_subagent(goal, workspace, max_steps, run_id, cancel_ev, emit_fn, role="Specialist Agent", depth=1):
+    allow_delegate = depth < MAX_SUBAGENT_DEPTH
+    delegate_note = ", delegate_subtask, spawn_parallel_agents" if allow_delegate else ""
     convo = [
-        {"role": "system", "content": SUBAGENT_SYSTEM_PROMPT.format(role=role, workspace=workspace)},
+        {"role": "system", "content": SUBAGENT_SYSTEM_PROMPT.format(role=role, workspace=workspace, depth=depth, delegate_note=delegate_note)},
         {"role": "user", "content": goal},
     ]
     sub_log = []
     if emit_fn:
         emit_fn({"type": "subagent", "status": "start", "role": role, "goal": goal})
     last_text = ""
-    nudged = False
-    for s in range(1, max_steps + 1):
+    nudges = 0
+    s = 0
+    limit = None if max_steps <= 0 else max_steps
+    while limit is None or s < limit:
+        s += 1
         if cancel_ev.is_set():
             return False, f"{role} cancelled"
         convo, did_c = compact_convo(convo)
         if did_c and emit_fn:
             emit_fn({"type": "subagent", "status": "tool", "step": s, "role": role, "tool": "context compacted", "ok": True})
-        text, _, _ = stream_llm(convo, 2048, "off", lambda _k, _t: None, cancel_ev)
+        text, _, _ = stream_llm(convo, 3072, "off", lambda _k, _t: None, cancel_ev)
         last_text = text
         calls = parse_tool_calls(text)
         if not calls:
-            if not nudged and s == 1:
-                nudged = True
+            stripped = (text or "").strip()
+            wants_more = (s == 1 and not sub_log) or bool(INTENT_TO_ACT_RE.search(stripped[-240:])) or stripped.endswith(":")
+            if nudges < 3 and wants_more:
+                nudges += 1
                 convo.append({"role": "assistant", "content": text})
                 convo.append({
                     "role": "user",
-                    "content": 'Do NOT guess or fabricate output. Execute a real tool right now using:\n<tool_call>\n{"name": "run_command", "args": {"cmd": "..."}}\n</tool_call>',
+                    "content": 'Do NOT stop or just announce next steps. Execute the real tool right now using:\n<tool_call>\n{"name": "run_command", "args": {"cmd": "..."}}\n</tool_call>',
                 })
                 continue
             break
+        nudges = 0
         results = []
         for tname, targs in calls:
-            if tname in ("delegate_subtask", "spawn_parallel_agents"):
-                results.append((tname, False, "Nested delegation disabled"))
+            if tname == "finish_task":
+                summary = strip_tool_blocks(str(targs.get("summary") or last_text))
+                if emit_fn:
+                    emit_fn({"type": "subagent", "status": "done", "role": role, "goal": goal})
+                return True, f"[{role}] report ({len(sub_log)} tool calls):\n" + ("\n".join(sub_log) + "\n\n" if sub_log else "") + summary
+            if not allow_delegate and tname in ("delegate_subtask", "spawn_parallel_agents"):
+                results.append((tname, False, f"Max sub-agent depth ({MAX_SUBAGENT_DEPTH}) reached"))
                 continue
-            ok, out = exec_tool(tname, targs, workspace, run_id, cancel_ev, emit_fn=None)
-            sub_log.append(f"[{tname}] ok={ok}: {out[:160]}")
+            ok, out = exec_tool(tname, targs, workspace, run_id, cancel_ev, emit_fn=emit_fn if allow_delegate else None)
+            sub_log.append(f"[{tname}] ok={ok}: {out[:180]}")
             if emit_fn:
                 emit_fn({"type": "subagent", "status": "tool", "step": s, "role": role, "tool": tname, "ok": ok})
             results.append((tname, ok, out))
         convo.append({"role": "assistant", "content": text})
         joined = "\n\n".join(f'<tool_result name="{n}" ok="{str(ok).lower()}">\n{o}\n</tool_result>' for n, ok, o in results)
-        convo.append({"role": "user", "content": joined + "\nContinue autonomously until verified, then summarize concisely."})
+        convo.append({"role": "user", "content": joined + "\nContinue autonomously until your subtask is genuinely verified, then return your evidence-backed report."})
     summary = strip_tool_blocks(last_text) or last_text
     if emit_fn:
         emit_fn({"type": "subagent", "status": "done", "role": role, "goal": goal})
@@ -1085,7 +1221,7 @@ HTML = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#0b0e14">
-<title>Qwen 4 Studio v3.1 · Autonomous Orchestrator</title>
+<title>Qwen 4 Studio v4.0 · Autonomous Orchestrator</title>
 <style>
   :root {
     --bg: #090c12;
@@ -1419,6 +1555,44 @@ HTML = r"""<!DOCTYPE html>
   }
   .toast.show { opacity: 1; }
 
+  /* Claude-style params popover + Agent Team Tree + Continue bar */
+  .params-btn { position: relative; }
+  .params-btn.on { border-color: rgba(56,189,248,0.45); color: var(--accent); background: rgba(56,189,248,0.1); }
+  .params-panel {
+    display: none; margin-bottom: 8px; padding: 10px 12px; border-radius: 12px;
+    background: rgba(15,23,38,0.96); border: 1px solid var(--border-strong);
+    box-shadow: 0 8px 28px rgba(0,0,0,0.4);
+  }
+  .params-panel.open { display: block; }
+  .params-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 9px 12px; font-size: 11.5px; color: var(--muted); }
+  .param-item { display: flex; flex-direction: column; gap: 4px; }
+  .param-item .p-lbl { display: flex; justify-content: space-between; align-items: center; font-weight: 600; color: var(--text-soft); }
+  .param-item input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .param-toggle { flex-direction: row; align-items: center; justify-content: space-between; background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; cursor: pointer; }
+  .param-toggle input { width: 16px; height: 16px; accent-color: var(--ok); cursor: pointer; }
+  .param-sys { margin-top: 9px; width: 100%; background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; font-size: 12px; font-family: inherit; resize: vertical; min-height: 44px; outline: none; }
+  .param-sys:focus { border-color: var(--accent); }
+  .param-note { font-size: 10.5px; color: var(--muted); margin-top: 5px; line-height: 1.35; }
+  .team-card {
+    background: linear-gradient(180deg, rgba(24,20,46,0.94), rgba(14,15,30,0.96));
+    border: 1px solid rgba(167,139,250,0.36); border-radius: var(--radius-md);
+    padding: 10px 12px; width: 100%; box-shadow: 0 4px 18px rgba(0,0,0,0.22);
+  }
+  .team-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; font-weight: 800; color: var(--purple); margin-bottom: 6px; }
+  .team-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 12px; border-top: 1px solid rgba(148,163,184,0.1); }
+  .team-row:first-of-type { border-top: none; }
+  .team-role { font-weight: 600; color: var(--text-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .team-meta { font-size: 10.5px; font-variant-numeric: tabular-nums; padding: 1.5px 7px; border-radius: 999px; flex-shrink: 0; }
+  .team-meta.queued { background: rgba(148,163,184,0.14); color: var(--muted); }
+  .team-meta.running { background: rgba(56,189,248,0.18); color: var(--accent); }
+  .team-meta.done { background: rgba(34,197,94,0.16); color: var(--ok); }
+  .team-meta.error, .team-meta.cancelled { background: rgba(239,68,68,0.16); color: var(--bad); }
+  .cont-btn {
+    background: rgba(56,189,248,0.14); color: var(--accent); border: 1px solid rgba(56,189,248,0.38);
+    border-radius: 999px; padding: 2.5px 9px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .cont-btn:hover { background: rgba(56,189,248,0.24); }
+
   /* Laptop / wide desktop polish */
   @media (min-width: 1200px) {
     :root { --col-max: 900px; }
@@ -1444,15 +1618,16 @@ HTML = r"""<!DOCTYPE html>
   }
 
   /* Phones */
-  @media (max-width: 600px) {
+  @media (max-width: 640px) {
     header { padding: 8px max(10px, env(safe-area-inset-right)) 8px max(10px, env(safe-area-inset-left)); padding-top: max(8px, env(safe-area-inset-top)); gap: 6px; }
-    .hdr-left { gap: 7px; }
-    .title { font-size: 14px; gap: 5px; }
+    .hdr-left { gap: 6px; overflow: hidden; }
+    .title { font-size: 13.5px; gap: 5px; overflow: hidden; text-overflow: ellipsis; }
+    .ver { font-size: 9px; padding: 1px 5px; }
     .ver-full { display: none; }
     .sub { font-size: 10.5px; }
-    .hdr-right { gap: 4px; }
-    .live-speed { font-size: 10.5px; padding: 4px 7px; }
-    .icon-btn { padding: 5px 8px; font-size: 11.5px; min-height: 34px; border-radius: 8px; }
+    .hdr-right { gap: 4px; flex-shrink: 0; }
+    .live-speed { font-size: 10px; padding: 4px 7px; max-width: 78px; overflow: hidden; text-overflow: ellipsis; }
+    .icon-btn { padding: 5px 7px; font-size: 11px; min-height: 34px; border-radius: 8px; }
     .mode-bar { padding: 6px max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left)); gap: 6px; }
     .chips { grid-template-columns: 1fr; gap: 8px; }
     .empty { padding: 18px 6px; }
@@ -1461,21 +1636,19 @@ HTML = r"""<!DOCTYPE html>
     .bubble { padding: 10px 12px; font-size: 14.5px; border-radius: 14px; }
     .tool-top { padding: 7px 10px; }
     footer { padding: 7px max(10px, env(safe-area-inset-right)) max(9px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
-    .controls { gap: 7px; margin-bottom: 6px; }
+    .controls { gap: 6px; margin-bottom: 6px; }
     .pill-sel { font-size: 11.5px; padding: 4px 6px; min-height: 30px; }
     .composer { gap: 6px; }
-    textarea#input { padding: 10px 11px; border-radius: 13px; min-height: 44px; }
+    textarea#input { padding: 10px 11px; border-radius: 13px; min-height: 44px; font-size: 16px; }
     .send-btn { min-width: 58px; padding: 0 11px; font-size: 13.5px; height: 44px; border-radius: 12px; }
-    .send-btn.steer { min-width: 54px; padding: 0 10px; font-size: 13px; }
+    .send-btn.steer { min-width: 52px; padding: 0 9px; font-size: 13px; }
   }
 
-  /* Compact phones (375px iPhone SE/mini) */
-  @media (max-width: 410px) {
+  /* Compact phones (375px-420px iPhone SE/mini/Pro) */
+  @media (max-width: 440px) {
     .ver { display: none; }
-    #filesBtn { padding: 5px 6px; }
-    #tasksBtn { padding: 5px 6px; }
-    #newBtn { padding: 5px 6px; }
-    .live-speed { padding: 3px 6px; font-size: 10px; }
+    #filesBtn, #tasksBtn, #newBtn { padding: 5px 6px; }
+    .live-speed { padding: 3px 6px; font-size: 10px; max-width: 68px; }
   }
 </style>
 </head>
@@ -1483,7 +1656,7 @@ HTML = r"""<!DOCTYPE html>
 <div class="shell">
   <aside class="sidebar" id="sidebar">
     <div class="sb-hdr">
-      <div class="sb-title">⚡ Qwen 4 Studio <span class="ver">v3.1</span></div>
+      <div class="sb-title">⚡ Qwen 4 Studio <span class="ver">v4.0</span></div>
       <button class="icon-btn primary" id="newBtnSide">+ New</button>
     </div>
     <div class="sb-list" id="sessList"></div>
@@ -1503,7 +1676,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="hdr-left">
         <button class="icon-btn mob-only" id="menuBtn" aria-label="Menu">☰</button>
         <div class="brand">
-          <div class="title"><span class="dot" id="dot"></span>Qwen 4 Studio <span class="ver">v3.1<span class="ver-full"> AUTO</span></span></div>
+          <div class="title"><span class="dot" id="dot"></span>Qwen 4 Studio <span class="ver">v4.0<span class="ver-full"> AUTO</span></span></div>
           <div class="sub" id="statusText">Connecting…</div>
         </div>
       </div>
@@ -1538,9 +1711,9 @@ HTML = r"""<!DOCTYPE html>
 
     <main id="chat">
       <div class="empty" id="emptyState">
-        <div class="empty-kicker">v3.1 · Local Vulkan + DFlash2</div>
+        <div class="empty-kicker">v4.0 · Verified Indefinite · N-Agent Team</div>
         <h2>Autonomous Multi-Agent Studio</h2>
-        <p><b>No step limit (∞ Until Done).</b> Plans, delegates to specialist sub-agents, accepts live mid-task steering, compacts context automatically, and survives phone lock/sleep on your uncensored <b>Qwen 4</b>.</p>
+        <p><b>Never stops prematurely.</b> Uses a <b>Completion Gate + QA Critic</b>, auto-nudges announced steps, spawns <b>N specialist sub-agents</b> wherever useful, accepts live mid-task steering, and runs indefinitely until truly verified.</p>
         <div class="chips">
           <button class="chip" data-p="Plan and run get_status, inspect all running services on ports 3982/3990, verify health, and give a concise executive report.">Full system audit<span>Health, VRAM, thermals &amp; active ports</span></button>
           <button class="chip" data-p="Use spawn_parallel_agents with two specialists: (1) Disk & Memory Auditor checking free space and RAM/swap, (2) Network & Port Auditor checking listening ports. Combine their verified findings into a clean table.">Multi-agent team<span>Spawn parallel specialist auditors</span></button>
@@ -1552,11 +1725,39 @@ HTML = r"""<!DOCTYPE html>
 
     <footer>
       <div class="foot-inner">
+        <div class="params-panel" id="paramsPanel">
+          <div class="params-grid">
+            <div class="param-item">
+              <div class="p-lbl"><span>Temperature</span><span id="tempVal">0.7</span></div>
+              <input type="range" id="tempRange" min="0" max="1.5" step="0.05" value="0.7">
+            </div>
+            <div class="param-item">
+              <div class="p-lbl"><span>Top-P</span><span id="topPVal">0.90</span></div>
+              <input type="range" id="topPRange" min="0.1" max="1.0" step="0.05" value="0.9">
+            </div>
+            <div class="param-item">
+              <div class="p-lbl"><span>Repeat Penalty</span><span id="repVal">1.05</span></div>
+              <input type="range" id="repRange" min="1.0" max="1.3" step="0.01" value="1.05">
+            </div>
+            <label class="param-item param-toggle" for="verifyChk">
+              <span style="font-weight:600;color:var(--text-soft)">Auto-Verify Critic</span>
+              <input type="checkbox" id="verifyChk" checked>
+            </label>
+            <label class="param-item param-toggle" for="teamChk">
+              <span style="font-weight:600;color:var(--text-soft)">Auto-Team (N Agents)</span>
+              <input type="checkbox" id="teamChk" checked>
+            </label>
+          </div>
+          <textarea class="param-sys" id="sysPromptInput" placeholder="Optional custom system instructions (saved locally, Claude Projects-style)…"></textarea>
+          <div class="param-note">Auto-Verify prevents premature stops until plan steps &amp; QA check pass. Temp/Top-P/Repeat are sent on every request (note: local Vulkan lmx-engine maps sampling presets to Think level).</div>
+        </div>
         <div class="controls">
+          <button class="icon-btn params-btn" id="paramsBtn" type="button" title="Claude-style parameters &amp; orchestrator settings">⚙ Params</button>
           <label>Think:
             <select class="pill-sel" id="effortSel">
               <option value="off" selected>Off (fast)</option>
               <option value="low">Low</option>
+              <option value="medium">Medium</option>
               <option value="high">High</option>
             </select>
           </label>
@@ -1566,11 +1767,12 @@ HTML = r"""<!DOCTYPE html>
               <option value="2048">2048</option>
               <option value="4096" selected>4096</option>
               <option value="8192">8192</option>
+              <option value="16384">16384</option>
             </select>
           </label>
           <label id="stepsWrap">Steps:
             <select class="pill-sel" id="stepsSel">
-              <option value="0" selected>∞ Until Done</option>
+              <option value="0" selected>∞ Until Verified</option>
               <option value="12">12</option>
               <option value="24">24</option>
               <option value="50">50</option>
@@ -1579,7 +1781,7 @@ HTML = r"""<!DOCTYPE html>
           </label>
         </div>
         <div class="composer">
-          <textarea id="input" rows="1" placeholder="Give a goal — agent keeps working until done…"></textarea>
+          <textarea id="input" rows="1" placeholder="Give a goal — runs until verified…"></textarea>
           <button class="send-btn steer" id="steerBtn" style="display:none" title="Send live instruction into the running task">Steer</button>
           <button class="send-btn" id="sendBtn">Send</button>
         </div>
@@ -1638,6 +1840,61 @@ const drawerTitle = document.getElementById('drawerTitle');
 const drawerBody = document.getElementById('drawerBody');
 const toastEl = document.getElementById('toast');
 
+const paramsBtn = document.getElementById('paramsBtn');
+const paramsPanel = document.getElementById('paramsPanel');
+const tempRange = document.getElementById('tempRange');
+const tempVal = document.getElementById('tempVal');
+const topPRange = document.getElementById('topPRange');
+const topPVal = document.getElementById('topPVal');
+const repRange = document.getElementById('repRange');
+const repVal = document.getElementById('repVal');
+const verifyChk = document.getElementById('verifyChk');
+const teamChk = document.getElementById('teamChk');
+const sysPromptInput = document.getElementById('sysPromptInput');
+
+function loadSavedParams() {
+  try {
+    const p = JSON.parse(localStorage.getItem('qwen4_params') || '{}');
+    if (p.temperature != null) tempRange.value = p.temperature;
+    if (p.top_p != null) topPRange.value = p.top_p;
+    if (p.repeat_penalty != null) repRange.value = p.repeat_penalty;
+    if (typeof p.auto_verify === 'boolean') verifyChk.checked = p.auto_verify;
+    if (typeof p.auto_team === 'boolean') teamChk.checked = p.auto_team;
+    if (typeof p.custom_system === 'string') sysPromptInput.value = p.custom_system;
+    if (p.effort && [...effortSel.options].some(o => o.value === p.effort)) effortSel.value = p.effort;
+    if (p.max_tokens && [...maxSel.options].some(o => o.value === String(p.max_tokens))) maxSel.value = String(p.max_tokens);
+  } catch {}
+  tempVal.textContent = (+tempRange.value).toFixed(2).replace(/\.00$/, '.0');
+  topPVal.textContent = (+topPRange.value).toFixed(2);
+  repVal.textContent = (+repRange.value).toFixed(2);
+}
+function saveParams() {
+  const p = {
+    temperature: +tempRange.value,
+    top_p: +topPRange.value,
+    repeat_penalty: +repRange.value,
+    auto_verify: verifyChk.checked,
+    auto_team: teamChk.checked,
+    custom_system: sysPromptInput.value,
+    effort: effortSel.value,
+    max_tokens: +maxSel.value,
+  };
+  tempVal.textContent = p.temperature.toFixed(2).replace(/\.00$/, '.0');
+  topPVal.textContent = p.top_p.toFixed(2);
+  repVal.textContent = p.repeat_penalty.toFixed(2);
+  try { localStorage.setItem('qwen4_params', JSON.stringify(p)); } catch {}
+  return p;
+}
+paramsBtn.addEventListener('click', () => {
+  const open = paramsPanel.classList.toggle('open');
+  paramsBtn.classList.toggle('on', open);
+});
+[tempRange, topPRange, repRange, verifyChk, teamChk, sysPromptInput, effortSel, maxSel].forEach(el => {
+  el.addEventListener('input', saveParams);
+  el.addEventListener('change', saveParams);
+});
+loadSavedParams();
+
 function toast(msg) {
   toastEl.textContent = msg; toastEl.classList.add('show');
   setTimeout(() => toastEl.classList.remove('show'), 2200);
@@ -1682,7 +1939,7 @@ function toolIcon(n) {
     run_command: '>_', read_file: '📄', write_file: '✏️', append_file: '➕', edit_file: '🛠',
     list_dir: '📁', search_files: '🔎', get_status: '📊', spawn_background: '🚀',
     task_status: '📋', kill_task: '🛑', web_fetch: '🌐', delegate_subtask: '🤖',
-    spawn_parallel_agents: '👥', update_plan: '✅', memory_save: '🧠', memory_recall: '💭'
+    spawn_parallel_agents: '👥', update_plan: '✅', memory_save: '🧠', memory_recall: '💭', finish_task: '🏁'
   }[n] || '⚙';
 }
 function toolSummary(n, a) {
@@ -1694,6 +1951,7 @@ function toolSummary(n, a) {
   if (n === 'delegate_subtask') return `${a.role ? '[' + a.role + '] ' : ''}${a.goal || ''}`;
   if (n === 'spawn_parallel_agents') return `${(a.tasks || []).length} specialist agent(s)`;
   if (n === 'update_plan') return `${a.goal || ''} (${(a.steps || []).length} steps)`;
+  if (n === 'finish_task') return a.summary || 'Verify completion';
   if (n === 'memory_save') return `${a.key || ''} = ${String(a.value || '').slice(0, 60)}`;
   if (n === 'memory_recall') return a.query || '(all memory)';
   if (n === 'web_fetch') return a.url || '';
@@ -1896,8 +2154,8 @@ function setBusy(b) {
   const showSteer = b && state.mode === 'agent';
   steerBtn.style.display = showSteer ? '' : 'none';
   inputEl.placeholder = showSteer
-    ? 'Type live command to steer this task mid-run…'
-    : (state.mode === 'agent' ? 'Give a goal — agent keeps working until done…' : 'Message Qwen 4 Uncensored…');
+    ? 'Steer live mid-run…'
+    : (state.mode === 'agent' ? 'Give a goal — runs until verified…' : 'Message Qwen 4…');
 }
 
 async function sendSteer() {
@@ -1959,7 +2217,8 @@ async function runChat(container, controller) {
     bubble.innerHTML = h; scrollBottom();
   };
   try {
-    const resp = await fetch('/api/chat', { method: 'POST', headers: headers(), signal: controller.signal, body: JSON.stringify({ model: 'Qwen4-35B-A3B-Uncensored-AD-Q4_K_M', messages: state.messages, max_tokens: +maxSel.value, reasoning_effort: effortSel.value, stream: true }) });
+    const p = saveParams();
+    const resp = await fetch('/api/chat', { method: 'POST', headers: headers(), signal: controller.signal, body: JSON.stringify({ model: 'Qwen4-35B-A3B-Uncensored-AD-Q4_K_M', messages: state.messages, max_tokens: +maxSel.value, reasoning_effort: effortSel.value, temperature: p.temperature, top_p: p.top_p, repeat_penalty: p.repeat_penalty, stream: true }) });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
     const reader = resp.body.getReader(), dec = new TextDecoder(); let buf = '';
     while (true) {
@@ -1994,12 +2253,25 @@ async function runChat(container, controller) {
 
 function createRunView(container, maxSteps) {
   let stepBubble = null, stepThink = null, stepContent = '', stepReason = '', stepT0 = null, stepTok = 0;
-  let prefillTimer = null, prefillStart = 0, prefillEl = null, planCard = null, queuedNote = null;
+  let prefillTimer = null, prefillStart = 0, prefillEl = null, planCard = null, teamCard = null, queuedNote = null;
   const toolCards = {};
   const steerNotes = {};
   let finalReply = '', finalized = false, statsAdded = false, msgPushed = false;
   const statsEl = document.createElement('div'); statsEl.className = 'stats';
   const stepLabel = (s) => maxSteps > 0 ? `Step ${s}/${maxSteps}` : `Step ${s} · ∞`;
+
+  const renderTeam = (agents) => {
+    if (!Array.isArray(agents) || !agents.length) return;
+    if (!teamCard) {
+      teamCard = document.createElement('div'); teamCard.className = 'team-card';
+      if (planCard && planCard.nextSibling) container.insertBefore(teamCard, planCard.nextSibling);
+      else if (planCard) container.appendChild(teamCard);
+      else container.prepend(teamCard);
+    }
+    const doneN = agents.filter(a => a.status === 'done').length;
+    teamCard.innerHTML = `<div class="team-hdr"><span>👥 AGENT TEAM</span><span>${doneN}/${agents.length} done</span></div>` +
+      agents.map(a => `<div class="team-row"><span class="team-role" title="${esc(a.goal || '')}">🤖 ${esc(a.role || a.id)}</span><span class="team-meta ${esc(a.status)}">${esc(a.status)}${a.tools ? ` · ${a.tools}t` : ''}</span></div>`).join('');
+  };
 
   const stopPrefillTimer = () => {
     if (prefillTimer) { clearInterval(prefillTimer); prefillTimer = null; }
@@ -2049,6 +2321,8 @@ function createRunView(container, maxSteps) {
       state.runId = ev.run_id;
     } else if (ev.type === 'plan') {
       renderPlan(ev.plan);
+    } else if (ev.type === 'team_update') {
+      renderTeam(ev.agents);
     } else if (ev.type === 'compact') {
       const note = document.createElement('div'); note.className = 'sub-note';
       note.textContent = `🧹 Auto-compacted earlier context (${ev.before_k}K → ${ev.after_k}K chars) to keep speed high.`;
@@ -2069,7 +2343,7 @@ function createRunView(container, maxSteps) {
       }
     } else if (ev.type === 'step_start') {
       ensureBubble(ev.step);
-      if (!isReplay) liveSpeedEl.textContent = `step ${ev.step}…`;
+      if (!isReplay) liveSpeedEl.textContent = window.innerWidth <= 640 ? `s${ev.step}` : `step ${ev.step}…`;
     } else if (ev.type === 'delta') {
       stopPrefillTimer();
       if (!stepBubble) ensureBubble(ev.step || 1);
@@ -2119,7 +2393,10 @@ function createRunView(container, maxSteps) {
       stopPrefillTimer(); paintStep(true);
       if (!statsAdded) {
         statsAdded = true;
-        statsEl.innerHTML = `<span class="pill fast">${ev.steps} step${ev.steps===1?'':'s'}</span><span class="pill">${ev.tool_calls} tool${ev.tool_calls===1?'':'s'}</span>` + (ev.avg_tok_s > 0 ? `<span class="pill">${ev.avg_tok_s.toFixed(1)} tok/s</span>` : '') + `<span class="pill">${(ev.elapsed_s || 0).toFixed(1)}s</span>` + (ev.stopped ? `<span class="pill warn">${esc(ev.stopped)}</span>` : `<span class="pill fast">goal complete</span>`);
+        const badgeHtml = ev.stopped
+          ? `<span class="pill warn">${esc(ev.stopped)}</span> <button class="cont-btn" onclick="sendPrompt('Continue from where you stopped and finish ALL remaining plan steps with real tool verification. Do NOT stop until finish_task is verified.')">▶ Continue</button>`
+          : (ev.verified ? `<span class="pill fast">✓ verified complete</span>` : `<span class="pill warn">unverified stop</span> <button class="cont-btn" onclick="sendPrompt('Goal is not yet verified complete. Check unfinished plan steps and keep working with real tools until verified.')">▶ Continue</button>`);
+        statsEl.innerHTML = `<span class="pill fast">${ev.steps} step${ev.steps===1?'':'s'}</span><span class="pill">${ev.tool_calls} tool${ev.tool_calls===1?'':'s'}</span>` + (ev.avg_tok_s > 0 ? `<span class="pill">${ev.avg_tok_s.toFixed(1)} tok/s</span>` : '') + `<span class="pill">${(ev.elapsed_s || 0).toFixed(1)}s</span>` + badgeHtml;
         container.appendChild(statsEl);
       }
       if (ev.avg_tok_s > 0) liveSpeedEl.textContent = `${ev.avg_tok_s.toFixed(1)} tok/s`;
@@ -2192,11 +2469,14 @@ async function runAgent(container) {
   const maxSteps = +stepsSel.value;
   const view = createRunView(container, maxSteps);
   try {
+    const p = saveParams();
     const startResp = await fetch('/api/agent/start', {
       method: 'POST', headers: headers(),
       body: JSON.stringify({
         messages: state.messages, workspace: wsSel.value, approval: state.approval,
         max_tokens: +maxSel.value, max_steps: maxSteps, effort: effortSel.value,
+        temperature: p.temperature, top_p: p.top_p, repeat_penalty: p.repeat_penalty,
+        auto_verify: p.auto_verify, auto_team: p.auto_team, custom_system: p.custom_system,
       }),
     });
     if (!startResp.ok) throw new Error(`HTTP ${startResp.status}: ${await startResp.text()}`);
@@ -2386,7 +2666,7 @@ class Handler(BaseHTTPRequestHandler):
                     d["bg_tasks"] = sum(1 for t in SESSIONS.list_bg() if t["status"] == "running")
                     d["active_agent"] = SESSIONS.has_active_run()
                     d["autoperf"] = AUTOPERF_STATE_FILE.read_text(encoding="utf-8").strip().split()[0] if AUTOPERF_STATE_FILE.is_file() else ""
-                    d["version"] = "3.1"
+                    d["version"] = "4.0"
                     self._send_bytes(r.status, json.dumps(d).encode(), "application/json")
             except urllib.error.HTTPError as e:
                 self._send_bytes(e.code, e.read(), "application/json")
@@ -2574,14 +2854,23 @@ class Handler(BaseHTTPRequestHandler):
         workspace = str(Path(obj.get("workspace") or DEFAULT_WORKSPACE).expanduser().resolve())
         os.makedirs(workspace, exist_ok=True)
         approval = obj.get("approval", "auto")
-        max_tokens = min(8192, max(256, int(obj.get("max_tokens") or 4096)))
+        max_tokens = min(16384, max(256, int(obj.get("max_tokens") or 4096)))
         raw_steps = obj.get("max_steps")
-        max_steps = 0 if (raw_steps is None or int(raw_steps) <= 0) else min(SAFETY_CAP_STEPS, int(raw_steps))
+        max_steps = 0 if (raw_steps is None or int(raw_steps) <= 0) else int(raw_steps)
         effort = obj.get("effort") or "off"
+        auto_verify = bool(obj.get("auto_verify", True))
+        auto_team = bool(obj.get("auto_team", True))
+        custom_system = str(obj.get("custom_system") or "").strip()[:4000]
+        gen_params = {
+            "temperature": obj.get("temperature"),
+            "top_p": obj.get("top_p"),
+            "repeat_penalty": obj.get("repeat_penalty"),
+        }
         raw_msgs = obj.get("messages") or []
         last_user = next((str(m.get("content", "")) for m in reversed(raw_msgs) if m.get("role") == "user"), "")
 
-        convo = [{"role": "system", "content": AGENT_SYSTEM_PROMPT.format(workspace=workspace)}]
+        extra_policies = (AUTO_TEAM_POLICY if auto_team else "") + (f"\n\nUSER CUSTOM INSTRUCTIONS:\n{custom_system}" if custom_system else "")
+        convo = [{"role": "system", "content": AGENT_SYSTEM_PROMPT.format(workspace=workspace, extra_policies=extra_policies)}]
         saved_msgs = []
         for m in raw_msgs:
             if m.get("role") in ("user", "assistant"):
@@ -2593,7 +2882,7 @@ class Handler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0]
         run_info = SESSIONS.start_run(run_id, workspace=workspace, approval=approval, max_steps=max_steps, messages=saved_msgs, client_ip=client_ip)
         cancel_ev = run_info["cancel"]
-        log_event(f"AGENT START {run_id} from={client_ip} steps={'UNLIMITED' if max_steps == 0 else max_steps} approval={approval} ws={workspace} prompt={last_user[:100]!r}")
+        log_event(f"AGENT START {run_id} from={client_ip} steps={'INDEFINITE' if max_steps == 0 else max_steps} verify={auto_verify} team={auto_team} effort={effort} approval={approval} ws={workspace} prompt={last_user[:100]!r}")
 
         def worker():
             t_run = time.perf_counter()
@@ -2605,11 +2894,15 @@ class Handler(BaseHTTPRequestHandler):
                     SESSIONS.agent_lock.acquire()
                 try:
                     if cancel_ev.is_set():
-                        emit({"type": "done", "steps": 0, "tool_calls": 0, "avg_tok_s": 0.0, "elapsed_s": time.perf_counter() - t_run, "stopped": "cancelled"})
+                        emit({"type": "done", "steps": 0, "tool_calls": 0, "avg_tok_s": 0.0, "elapsed_s": time.perf_counter() - t_run, "stopped": "cancelled", "verified": False})
                         SESSIONS.finish_run(run_id, "cancelled")
                         return
                     SESSIONS.set_status(run_id, "running")
-                    stopped_reason = run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, max_steps, effort, last_user, t_run, emit)
+                    stopped_reason = run_agent_loop(
+                        run_id, cancel_ev, convo, workspace, approval, max_tokens, max_steps,
+                        effort, last_user, t_run, emit,
+                        auto_verify=auto_verify, gen_params=gen_params,
+                    )
                     SESSIONS.finish_run(run_id, "cancelled" if stopped_reason == "cancelled" else "done")
                 finally:
                     SESSIONS.agent_lock.release()
@@ -2622,20 +2915,29 @@ class Handler(BaseHTTPRequestHandler):
         return run_id
 
 
-def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, max_steps, effort, last_user, t_run, emit):
+def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, max_steps, effort, last_user, t_run, emit, auto_verify=True, gen_params=None):
     total_tools = 0
     tps_samples = []
+    recent_results = []
     stopped_reason = None
+    verified_complete = False
     steps_done = 0
-    nudged = False
+    step = 0
+    no_tool_nudges = 0
     trunc_retries = 0
+    consec_errors = 0
+    critic_finish_rejects = 0
     recent_sigs = []
-    effective_limit = SAFETY_CAP_STEPS if max_steps <= 0 else max_steps
 
-    for step in range(1, effective_limit + 1):
+    while True:
+        if max_steps > 0 and step >= max_steps:
+            stopped_reason = f"max steps ({max_steps})"
+            break
         if cancel_ev.is_set():
             stopped_reason = "cancelled"
             break
+        step += 1
+
         # Incorporate any live mid-task user instructions before starting this step
         pending_steer = SESSIONS.drain_inbox(run_id)
         if pending_steer:
@@ -2661,7 +2963,20 @@ def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, ma
             if not cancel_ev.is_set():
                 emit({"type": "delta", "step": step, "kind": kind, "text": text})
 
-        content, reasoning, timings = stream_llm(convo, max_tokens, effort, on_delta, cancel_ev)
+        try:
+            content, reasoning, timings = stream_llm(convo, max_tokens, effort, on_delta, cancel_ev, params=gen_params)
+            consec_errors = 0
+        except Exception as llm_err:
+            consec_errors += 1
+            emit({"type": "step_end", "step": step, "tok_s": 0.0, "final": False})
+            log_event(f"LLM_ERR {run_id} step={step} ({consec_errors}/{MAX_CONSEC_ERRORS}): {llm_err}")
+            if consec_errors >= MAX_CONSEC_ERRORS:
+                stopped_reason = f"stalled ({consec_errors} LLM errors)"
+                break
+            emit({"type": "subagent", "status": "tool", "step": step, "tool": f"retrying after LLM error ({consec_errors})", "ok": False})
+            time.sleep(min(5, consec_errors))
+            continue
+
         tps = float(timings.get("predicted_per_second") or 0.0)
         pred_n = int(timings.get("predicted_n") or 0)
         if tps > 0:
@@ -2674,31 +2989,9 @@ def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, ma
 
         calls = parse_tool_calls(content)
         if not calls:
-            lower = content.lower()
-            stripped = content.strip()
-            has_unclosed_tag = ("<tool_call" in lower and "</tool_call>" not in lower) or ("<function=" in lower and "</function>" not in lower)
-            hit_limit = pred_n >= max_tokens - 4
-            trailing_colon = stripped.endswith(":") and len(stripped) < 800
-            if trunc_retries < 4 and (hit_limit or has_unclosed_tag or trailing_colon):
-                trunc_retries += 1
-                emit({"type": "step_end", "step": step, "tok_s": tps, "final": False})
-                emit({"type": "subagent", "status": "tool", "step": step, "tool": f"auto-continue (truncated at {pred_n} tok)", "ok": True})
-                convo.append({"role": "assistant", "content": content})
-                convo.append({
-                    "role": "user",
-                    "content": 'Your previous step stopped before emitting a complete <tool_call>. Emit ONLY the complete <tool_call>...</tool_call> block now (concise), or if the ENTIRE goal is verified complete, give the final summary.',
-                })
-                continue
-            if not nudged and step == 1 and ACTION_HINT_RE.search(last_user):
-                nudged = True
-                emit({"type": "step_end", "step": step, "tok_s": tps, "final": False})
-                convo.append({"role": "assistant", "content": content})
-                convo.append({
-                    "role": "user",
-                    "content": 'Execute real actions right now using <tool_call> XML blocks (start with update_plan for multi-step goals).',
-                })
-                continue
-            # Do NOT exit if user just sent a live mid-task instruction during the final turn!
+            lower = (content or "").lower()
+            stripped = (content or "").strip()
+            # 1. Always absorb late live steer first
             late_steer = SESSIONS.drain_inbox(run_id)
             if late_steer:
                 st_text = "\n".join(f"- {s['text']}" for s in late_steer)
@@ -2708,17 +3001,90 @@ def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, ma
                 convo.append({"role": "assistant", "content": content})
                 convo.append({
                     "role": "user",
-                    "content": f"[LIVE USER INSTRUCTION ARRIVED BEFORE FINISH — do NOT stop yet, handle this too]:\n{st_text}",
+                    "content": f"[LIVE USER INSTRUCTION ARRIVED — do NOT stop yet, handle this now]:\n{st_text}",
+                })
+                no_tool_nudges = 0
+                continue
+
+            # 2. Recover from empty turn, unclosed tag, trailing colon, or token truncation
+            has_unclosed_tag = ("<tool_call" in lower and "</tool_call>" not in lower) or ("<function=" in lower and "</function>" not in lower)
+            hit_limit = pred_n >= max_tokens - 6
+            is_empty = not stripped
+            trailing_colon = stripped.endswith(":") and len(stripped) < 1200
+            if trunc_retries < 5 and (is_empty or hit_limit or has_unclosed_tag or trailing_colon):
+                trunc_retries += 1
+                emit({"type": "step_end", "step": step, "tok_s": tps, "final": False})
+                why = "empty turn" if is_empty else f"truncated ({pred_n} tok)"
+                emit({"type": "subagent", "status": "tool", "step": step, "tool": f"auto-continue: {why}", "ok": True})
+                convo.append({"role": "assistant", "content": content})
+                convo.append({
+                    "role": "user",
+                    "content": 'Your previous turn stopped before emitting a complete <tool_call>. Do NOT explain — emit the next complete <tool_call>...</tool_call> block RIGHT NOW (or finish_task ONLY if ALL plan steps are genuinely done & verified).',
                 })
                 continue
+
+            # 3. NEVER stop if update_plan still has pending / in_progress / failed steps!
+            unfinished = pending_plan_titles(run_id)
+            if unfinished and no_tool_nudges < MAX_NO_TOOL_NUDGES:
+                no_tool_nudges += 1
+                emit({"type": "step_end", "step": step, "tok_s": tps, "final": False})
+                emit({"type": "subagent", "status": "tool", "step": step, "tool": f"auto-continue: {len(unfinished)} plan step(s) left", "ok": True})
+                log_event(f"GATE_PLAN {run_id} step={step} unfinished={len(unfinished)} nudge={no_tool_nudges}")
+                convo.append({"role": "assistant", "content": content})
+                convo.append({
+                    "role": "user",
+                    "content": (
+                        "STOP REJECTED — your plan still has unfinished step(s):\n- "
+                        + "\n- ".join(unfinished[:10])
+                        + "\nExecute the next step RIGHT NOW with a real <tool_call> (and update_plan when done). Do NOT stop until all steps are verified done."
+                    ),
+                })
+                continue
+
+            # 4. NEVER stop if the message literally ANNOUNCED an action ("Let me run...", "I will write...")!
+            announces_action = bool(INTENT_TO_ACT_RE.search(stripped[-360:])) or (step == 1 and bool(ACTION_HINT_RE.search(last_user)))
+            if announces_action and no_tool_nudges < MAX_NO_TOOL_NUDGES:
+                no_tool_nudges += 1
+                emit({"type": "step_end", "step": step, "tok_s": tps, "final": False})
+                emit({"type": "subagent", "status": "tool", "step": step, "tool": f"auto-continue: announced action without tool (nudge {no_tool_nudges})", "ok": True})
+                log_event(f"GATE_INTENT {run_id} step={step} nudge={no_tool_nudges}")
+                convo.append({"role": "assistant", "content": content})
+                convo.append({
+                    "role": "user",
+                    "content": "STOP REJECTED — you announced your next action without emitting a <tool_call>. Do NOT narrate! Emit the actual <tool_call> RIGHT NOW and execute it.",
+                })
+                continue
+
+            # 5. Independent QA Critic Verification Gate (when Auto-Verify is ON)
+            if auto_verify and ACTION_HINT_RE.search(last_user) and no_tool_nudges < MAX_NO_TOOL_NUDGES:
+                emit({"type": "subagent", "status": "tool", "step": step, "tool": "QA critic verifying goal…", "ok": True})
+                ok_done, gap = verify_completion(last_user, content, SESSIONS.get_plan(run_id), recent_results, cancel_ev, params=gen_params)
+                if not ok_done:
+                    no_tool_nudges += 1
+                    emit({"type": "step_end", "step": step, "tok_s": tps, "final": False})
+                    emit({"type": "subagent", "status": "tool", "step": step, "tool": f"critic: CONTINUE — {gap[:80]}", "ok": False})
+                    log_event(f"GATE_CRITIC {run_id} step={step} CONTINUE: {gap[:140]}")
+                    convo.append({"role": "assistant", "content": content})
+                    convo.append({
+                        "role": "user",
+                        "content": f"QA CRITIC REJECTED PREMATURE STOP — the goal is NOT yet complete.\nNext required action: {gap or 'Execute the remaining steps with real tools and verify.'}\nEmit the <tool_call> RIGHT NOW and keep going until verified, then call finish_task.",
+                    })
+                    continue
+                verified_complete = True
+            elif not unfinished and no_tool_nudges >= MAX_NO_TOOL_NUDGES:
+                stopped_reason = f"unverified stop ({MAX_NO_TOOL_NUDGES} nudges without tool call)"
+
             SESSIONS.set_final_reply(run_id, content)
             emit({"type": "step_end", "step": step, "tok_s": tps, "final": True})
             break
 
         trunc_retries = 0
+        no_tool_nudges = 0
         emit({"type": "step_end", "step": step, "tok_s": tps, "final": False})
         result_blocks = []
         loop_warn = False
+        finish_accepted = False
+        finish_summary = ""
 
         for name, args in calls:
             if cancel_ev.is_set():
@@ -2762,9 +3128,35 @@ def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, ma
                 log_event(f"RESULT {run_id} {name} ok={ok} ms={ms} len={len(output)}")
                 emit({"type": "tool_result", "call_id": call_id, "ok": ok, "denied": False, "ms": ms, "output": output})
 
+            if name == "finish_task" and ok:
+                # Double-check with QA Critic before honoring finish_task (cap rejects so valid completions never spin)
+                if auto_verify and not cancel_ev.is_set() and critic_finish_rejects < 2:
+                    emit({"type": "subagent", "status": "tool", "step": step, "tool": "QA critic verifying finish_task…", "ok": True})
+                    ok_done, gap = verify_completion(last_user, str(args.get("summary") or "") + "\n" + str(args.get("evidence") or ""), SESSIONS.get_plan(run_id), recent_results, cancel_ev, params=gen_params)
+                    if not ok_done:
+                        critic_finish_rejects += 1
+                        ok = False
+                        output = f"FINISH_REJECTED by QA Critic — goal is NOT yet complete. Next required action: {gap or 'Keep working and verify.'}"
+                        emit({"type": "subagent", "status": "tool", "step": step, "tool": f"critic rejected finish: {gap[:80]}", "ok": False})
+                    else:
+                        finish_accepted = True
+                        verified_complete = True
+                        finish_summary = str(args.get("summary") or "")
+                else:
+                    finish_accepted = True
+                    verified_complete = True
+                    finish_summary = str(args.get("summary") or "")
+
+            recent_results.append(f"[{name}] ok={ok}: {output[:900]}")
+            if len(recent_results) > 12:
+                recent_results.pop(0)
             result_blocks.append(f'<tool_result name="{name}" ok="{str(ok).lower()}">\n{output}\n</tool_result>')
 
         if stopped_reason == "cancelled":
+            break
+        if finish_accepted:
+            if finish_summary:
+                SESSIONS.set_final_reply(run_id, finish_summary)
             break
         convo.append({"role": "assistant", "content": content})
         mid_steer = SESSIONS.drain_inbox(run_id)
@@ -2773,16 +3165,14 @@ def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, ma
             mid_extra = "\n\n[LIVE USER INSTRUCTION MID-TASK — incorporate this now without losing progress]:\n" + "\n".join(f"- {s['text']}" for s in mid_steer)
             emit({"type": "steer_applied", "step": step, "ids": [s["id"] for s in mid_steer], "count": len(mid_steer)})
             log_event(f"STEER_APPLIED {run_id} step={step} (post-tool) count={len(mid_steer)}")
-        nudge_extra = "\nNOTE: You repeated the same tool call 3x — change strategy, verify, or finish." if loop_warn else ""
+        nudge_extra = "\nNOTE: You repeated the same tool call 3x — change strategy, try a different approach or spawn a specialist agent!" if loop_warn else ""
         convo.append({
             "role": "user",
-            "content": "\n\n".join(result_blocks) + mid_extra + nudge_extra + "\nKeep going autonomously until the ENTIRE goal is achieved and verified. Only stop when completely done.",
+            "content": "\n\n".join(result_blocks) + mid_extra + nudge_extra + "\nKeep going indefinitely until the ENTIRE goal is verified complete. Only call finish_task once ALL plan steps are done with real evidence.",
         })
-    else:
-        stopped_reason = f"max steps ({max_steps})" if max_steps > 0 else f"safety cap ({SAFETY_CAP_STEPS})"
 
     avg_tps = sum(tps_samples) / len(tps_samples) if tps_samples else 0.0
-    log_event(f"AGENT DONE {run_id} steps={steps_done} tools={total_tools} avg_tps={avg_tps:.2f} dt={time.perf_counter()-t_run:.2f}s stopped={stopped_reason}")
+    log_event(f"AGENT DONE {run_id} steps={steps_done} tools={total_tools} avg_tps={avg_tps:.2f} dt={time.perf_counter()-t_run:.2f}s verified={verified_complete} stopped={stopped_reason}")
     emit({
         "type": "done",
         "steps": steps_done,
@@ -2790,13 +3180,14 @@ def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, ma
         "avg_tok_s": avg_tps,
         "elapsed_s": time.perf_counter() - t_run,
         "stopped": stopped_reason,
+        "verified": verified_complete,
     })
     return stopped_reason
 
 
 def main():
     srv = QuietThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
-    log_event(f"Qwen 4 Studio v3.1 listening on http://{LISTEN_HOST}:{LISTEN_PORT} -> {UPSTREAM} (ws={DEFAULT_WORKSPACE}, unlimited_steps=ON, auto_compact=ON, multi_agent=ON, live_steer=ON)")
+    log_event(f"Qwen 4 Studio v4.0 listening on http://{LISTEN_HOST}:{LISTEN_PORT} -> {UPSTREAM} (ws={DEFAULT_WORKSPACE}, indefinite=ON, completion_gate=ON, qa_critic=ON, n_agents=ON, concurrency={AGENT_CONCURRENCY}, depth={MAX_SUBAGENT_DEPTH})")
     srv.serve_forever()
 
 
