@@ -3,7 +3,7 @@
 #   1. nvidia-powerd (RTX 4070 115W Dynamic Boost)
 #   2. lmx-autoperf v2 (automatic full-throttle when active <-> cool/balanced when idle)
 #   3. LocalMaxxer Qwen 4 (exact uncensored GGUF, Vulkan + DFlash2 Turbo, port 3982)
-#   4. Qwen 4 Studio v4.0 (indefinite verified loop + N-agent team + live steering, port 3990)
+#   4. Qwen 4 Studio v4.1 (indefinite verified loop + N-agent team + live steering, port 3990)
 set -u
 
 BRIDGE_SCRIPT="$HOME/scripts/start-qwen4-localmaxxer.sh"
@@ -171,11 +171,11 @@ start_services() {
   [ "$waited" -gt 0 ] && printf "\r%-60s\r" " "
   echo -e "${GREEN}✔ LocalMaxxer engine ready on ${BRIDGE_URL}${RESET}"
 
-  # 3. Start Qwen 4 Studio v4.0 on 0.0.0.0:3990
+  # 3. Start Qwen 4 Studio v4.1 on 0.0.0.0:3990
   if ui_listening; then
     echo -e "${GREEN}✔ Qwen 4 Studio UI already running on port 3990${RESET}"
   else
-    echo -e "${CYAN}▶ Starting Qwen 4 Studio v4.0…${RESET}"
+    echo -e "${CYAN}▶ Starting Qwen 4 Studio v4.1…${RESET}"
     : > "$UI_LOG"
     setsid nohup /usr/bin/python3 -u "$UI_SCRIPT" </dev/null >>"$UI_LOG" 2>&1 &
     local upid=$!

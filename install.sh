@@ -3,7 +3,7 @@
 # Installs ONLY the fast Qwen 4 stack + updated GUI agent harness:
 #   1. Patched LocalMaxxer v0.3.0 Rust+Vulkan engine (~/.local/bin/lmx-engine)
 #   2. OpenAI-compatible bridge with tool_prep + priority handling (~/scripts/lmx-openai-bridge.py, :3982)
-#   3. Qwen 4 Studio v4.0 responsive mobile/laptop agent UI (~/scripts/qwen4-lan-chat.py, :3990)
+#   3. Qwen 4 Studio v4.1 responsive mobile/laptop agent UI (~/scripts/qwen4-lan-chat.py, :3990)
 #   4. Automatic GPU Boost + Full-Throttle/Idle governor (optional, NVIDIA/ASUS Linux)
 #   5. One-click Desktop launcher (Start-Qwen4-Agent)
 set -euo pipefail

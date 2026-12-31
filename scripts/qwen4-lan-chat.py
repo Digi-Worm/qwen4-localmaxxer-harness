@@ -46,7 +46,8 @@ BG_LOG_DIR.mkdir(parents=True, exist_ok=True)
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 DANGEROUS_PATTERNS = [
-    r"\brm\s+(-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*r|-[a-zA-Z]*(rf|fr))\s+(/|\*|~|/home\s*$|/etc|/usr|/var|/boot)\b",
+    r"\brm\s+(-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*r|-[a-zA-Z]*(?:rf|fr))\s+(?:/\*?|~/?|\*|/home/?|/etc/?|/usr/?|/var/?|/boot/?)(?=\s|$|;|&&|\|\|)",
+    r"\brm\s+-[a-zA-Z]*(?:rf|fr)[a-zA-Z]*\s+--no-preserve-root\b",
     r"\bmkfs(\.[a-z0-9]+)?\b",
     r"\bdd\s+if=.*\bof=/dev/",
     r":\(\)\s*\{\s*:\|:&\s*\};:",
@@ -189,8 +190,9 @@ def compact_convo(convo, plan_state=None):
 
     sys_msg = convo[0]
     first_user = convo[1] if len(convo) > 1 else None
-    keep_tail = convo[-4:]
-    middle = convo[2:-4] if len(convo) > 6 else []
+    keep_tail = convo[-6:] if len(convo) > 8 else convo[-4:]
+    tail_len = len(keep_tail)
+    middle = convo[2:-tail_len] if len(convo) > (2 + tail_len) else []
 
     digested = []
     for m in middle:
@@ -198,8 +200,8 @@ def compact_convo(convo, plan_state=None):
         c = str(m.get("content", ""))
         if role == "assistant":
             c_clean = strip_tool_blocks(c)
-            if len(c_clean) > 260:
-                c_clean = c_clean[:240] + "…"
+            if len(c_clean) > 320:
+                c_clean = c_clean[:300] + "…"
             tc_names = [n for n, _ in parse_tool_calls(c)]
             if tc_names:
                 digested.append(f"[assistant called: {', '.join(tc_names)}] {c_clean}")
@@ -207,14 +209,14 @@ def compact_convo(convo, plan_state=None):
                 digested.append(f"[assistant] {c_clean}")
         elif role == "user":
             if "<tool_result" in c:
-                # Extract short summary per tool_result block
+                # Extract crisp digest per tool_result block
                 parts = []
                 for rm in re.finditer(r'<tool_result\s+name="([^"]+)"\s+ok="([^"]+)">(.*?)</tool_result>', c, re.DOTALL):
                     body = rm.group(3).strip().replace("\n", " ")
-                    parts.append(f"{rm.group(1)}(ok={rm.group(2)}): {body[:180]}")
-                digested.append("[results] " + " | ".join(parts) if parts else f"[tool_result] {c[:240]}")
+                    parts.append(f"{rm.group(1)}(ok={rm.group(2)}): {body[:360]}")
+                digested.append("[results] " + " | ".join(parts) if parts else f"[tool_result] {c[:360]}")
             else:
-                digested.append(f"[user] {c[:240]}")
+                digested.append(f"[user] {c[:320]}")
 
     plan_note = ""
     if plan_state:
@@ -294,6 +296,7 @@ class SessionState:
                 "cancel": threading.Event(),
                 "proc": None,
                 "approvals": {},
+                "inbox": [],
                 "plan": data.get("plan"),
                 "started_at": data.get("started_at") or time.time(),
                 "finished_at": data.get("finished_at") or time.time(),
@@ -320,8 +323,12 @@ class SessionState:
             "workspace": run["workspace"],
             "approval": run["approval"],
             "max_steps": run["max_steps"],
-            "messages": run["messages"],
-            "events": _compact_events(list(run["events"])),
+            "messages": run["messages"][-40:],
+            "events": [
+                ({**ev, "output": str(ev["output"])[:1800] + "\n… [truncated in snapshot]"}
+                 if ev.get("type") == "tool_result" and len(str(ev.get("output") or "")) > 2000 else ev)
+                for ev in _compact_events(list(run["events"]))[-220:]
+            ],
             "plan": run.get("plan"),
             "started_at": run["started_at"],
             "finished_at": run.get("finished_at"),
@@ -386,7 +393,7 @@ class SessionState:
             payload["idx"] = len(run["events"])
             run["events"].append(payload)
             cond = run["cond"]
-            if ev.get("type") in ("run_start", "step_end", "tool_pending", "tool_running", "tool_result", "subagent", "plan", "compact", "steer", "steer_applied", "done", "error"):
+            if ev.get("type") in ("run_start", "step_end", "tool_pending", "tool_running", "tool_result", "subagent", "plan", "team_update", "compact", "steer", "steer_applied", "done", "error"):
                 persist = True
             self._persist_run_locked(run, force=persist)
         with cond:
@@ -1535,7 +1542,8 @@ HTML = r"""<!DOCTYPE html>
   }
   .plan-hdr span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .plan-step { display: flex; align-items: flex-start; gap: 7px; font-size: var(--fs-sm); padding: 3px 0; color: var(--text-soft); line-height: 1.45; }
-  .plan-step.done { color: var(--muted); text-decoration: line-through; }
+  .plan-step.done { color: var(--muted); }
+  .plan-step.done span { text-decoration: line-through; }
   .plan-step.in_progress { color: #93c5fd; font-weight: 700; }
   .plan-step.failed { color: #fca5a5; }
 
@@ -1559,7 +1567,10 @@ HTML = r"""<!DOCTYPE html>
     backdrop-filter: blur(20px) saturate(165%); -webkit-backdrop-filter: blur(20px) saturate(165%);
     border: 1px solid var(--glass-edge); border-bottom-left-radius: 5px; width: 100%;
     box-shadow: var(--elev-1), var(--glass-spec);
+    white-space: normal;
   }
+  .bubble p { margin: 0 0 8px; }
+  .bubble p:last-child { margin-bottom: 0; }
   .bubble h1,.bubble h2,.bubble h3 { font-family: var(--font-display); margin: 10px 0 5px; line-height: 1.28; letter-spacing: -0.02em; }
   .bubble h1 { font-size: var(--fs-lg); }
   .bubble h2 { font-size: var(--fs-md); color: #e2e8f0; }
@@ -1766,6 +1777,48 @@ HTML = r"""<!DOCTYPE html>
   }
   .cont-btn:hover { background: rgba(56,189,248,0.26); }
 
+  /* ── FLOATING JUMP-TO-LATEST & LIVE RUN HUD ── */
+  .jump-btn {
+    display: none; position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: max(124px, calc(env(safe-area-inset-bottom) + 118px));
+    background: var(--glass-3); color: var(--accent);
+    backdrop-filter: blur(22px) saturate(180%); -webkit-backdrop-filter: blur(22px) saturate(180%);
+    border: 1px solid rgba(56,189,248,0.44); border-radius: 999px;
+    padding: 6px 14px; font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 700;
+    cursor: pointer; z-index: 35; box-shadow: var(--elev-2), var(--glass-spec);
+  }
+  .jump-btn.show { display: inline-flex; align-items: center; gap: 6px; }
+  .live-hud {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 7px; padding: 6px 11px; border-radius: 10px;
+    background: linear-gradient(90deg, rgba(56,189,248,0.12), rgba(167,139,250,0.10));
+    border: 1px solid rgba(56,189,248,0.28);
+    font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-soft);
+    font-variant-numeric: tabular-nums;
+  }
+  .live-hud.show { display: flex; }
+  .hud-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); animation: hudPulse 1.4s ease-in-out infinite; flex-shrink: 0; }
+  @keyframes hudPulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.45;transform:scale(.82)} }
+  .bubble-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(186,210,245,0.08); }
+  .bubble-act { background: transparent; color: var(--muted); border: 1px solid transparent; border-radius: 7px; padding: 2px 7px; font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 600; cursor: pointer; }
+  .bubble-act:hover { color: var(--accent); border-color: var(--glass-edge); background: rgba(255,255,255,0.04); }
+  .bubble blockquote { margin: 7px 0; padding: 5px 11px; border-left: 3px solid var(--accent); background: rgba(56,189,248,0.07); border-radius: 0 8px 8px 0; color: var(--text-soft); }
+  .bubble ul, .bubble ol { margin: 6px 0; padding-left: 20px; }
+  .bubble li { margin: 2px 0; }
+  .bubble hr { border: none; border-top: 1px solid var(--glass-edge); margin: 10px 0; }
+  .bubble a { color: var(--accent); text-decoration: none; border-bottom: 1px solid rgba(56,189,248,0.35); }
+  .bubble a:hover { border-bottom-color: var(--accent); }
+  .tool-top:hover { background: rgba(30, 46, 76, 0.62); }
+  .tool-card.collapsed .tool-out { display: none !important; }
+  .tool-chev { color: var(--muted); font-size: var(--fs-xs); margin-left: 4px; }
+  .controls { -webkit-mask-image: linear-gradient(to right, #000 92%, transparent 100%); mask-image: linear-gradient(to right, #000 92%, transparent 100%); padding-right: 14px; }
+  .grid-layer {
+    background-image:
+      radial-gradient(circle at 0 0, rgba(226, 238, 255, 0.24) 1px, transparent 1.6px),
+      linear-gradient(to right, rgba(203, 224, 255, 0.085) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(203, 224, 255, 0.075) 1px, transparent 1px);
+  }
+
   /* ── RESPONSIVE BREAKPOINTS ── */
   @media (min-width: 1200px) {
     :root { --col-max: 920px; }
@@ -1793,8 +1846,8 @@ HTML = r"""<!DOCTYPE html>
     .title { gap: 5px; overflow: hidden; text-overflow: ellipsis; }
     .ver-full { display: none; }
     .hdr-right { gap: 4px; flex-shrink: 0; }
-    .live-speed { padding: 4px 7px; max-width: 78px; overflow: hidden; text-overflow: ellipsis; }
-    .icon-btn { padding: 5px 7px; min-height: 34px; border-radius: 9px; }
+    .live-speed { padding: 4px 8px; }
+    .icon-btn { padding: 5px 8px; min-height: 34px; border-radius: 9px; }
     .mode-bar { padding: 6px max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left)); gap: 6px; }
     .chips { grid-template-columns: 1fr; gap: 9px; }
     .empty { padding: 18px 6px; }
@@ -1807,11 +1860,13 @@ HTML = r"""<!DOCTYPE html>
     textarea#input { padding: 10px 12px; border-radius: 13px; min-height: 44px; }
     .send-btn { min-width: 58px; padding: 0 11px; height: 44px; border-radius: 12px; }
     .send-btn.steer { min-width: 52px; padding: 0 9px; }
+    .title-extra { display: none; }
   }
   @media (max-width: 440px) {
     .ver { display: none; }
-    #filesBtn, #tasksBtn, #newBtn { padding: 5px 6px; }
-    .live-speed { padding: 3px 6px; max-width: 68px; }
+    .hdr-btn-txt { display: none; }
+    #filesBtn, #tasksBtn, #newBtn { padding: 5px 8px; min-width: 34px; }
+    .live-speed { padding: 4px 7px; }
   }
 </style>
 </head>
@@ -1825,7 +1880,7 @@ HTML = r"""<!DOCTYPE html>
 <div class="shell">
   <aside class="sidebar" id="sidebar">
     <div class="sb-hdr">
-      <div class="sb-title">⚡ Qwen 4 Studio <span class="ver">v4.0</span></div>
+      <div class="sb-title">⚡ Qwen 4 Studio <span class="ver">v4.1</span></div>
       <button class="icon-btn primary" id="newBtnSide">+ New</button>
     </div>
     <div class="sb-list" id="sessList"></div>
@@ -1845,15 +1900,15 @@ HTML = r"""<!DOCTYPE html>
       <div class="hdr-left">
         <button class="icon-btn mob-only" id="menuBtn" aria-label="Menu">☰</button>
         <div class="brand">
-          <div class="title"><span class="dot" id="dot"></span>Qwen 4 Studio <span class="ver">v4.0<span class="ver-full"> AUTO</span></span></div>
+          <div class="title"><span class="dot" id="dot"></span>Qwen 4<span class="title-extra"> Studio</span> <span class="ver">v4.1<span class="ver-full"> AUTO</span></span></div>
           <div class="sub" id="statusText">Connecting…</div>
         </div>
       </div>
       <div class="hdr-right">
         <div class="live-speed" id="liveSpeed">— tok/s</div>
-        <button class="icon-btn" id="filesBtn">Files</button>
-        <button class="icon-btn" id="tasksBtn">Tasks</button>
-        <button class="icon-btn" id="newBtn">New</button>
+        <button class="icon-btn" id="filesBtn" title="Workspace Files" aria-label="Files">📁<span class="hdr-btn-txt"> Files</span></button>
+        <button class="icon-btn" id="tasksBtn" title="Background Tasks" aria-label="Tasks">☰<span class="hdr-btn-txt"> Tasks</span></button>
+        <button class="icon-btn" id="newBtn" title="New Session" aria-label="New">＋<span class="hdr-btn-txt"> New</span></button>
       </div>
     </header>
 
@@ -1880,7 +1935,7 @@ HTML = r"""<!DOCTYPE html>
 
     <main id="chat">
       <div class="empty" id="emptyState">
-        <div class="empty-kicker">v4.0 · Verified Indefinite · N-Agent Team</div>
+        <div class="empty-kicker">v4.1 · Verified Indefinite · N-Agent Team</div>
         <h2>Autonomous Multi-Agent Studio</h2>
         <p><b>Never stops prematurely.</b> Uses a <b>Completion Gate + QA Critic</b>, auto-nudges announced steps, spawns <b>N specialist sub-agents</b> wherever useful, accepts live mid-task steering, and runs indefinitely until truly verified.</p>
         <div class="chips">
@@ -1893,7 +1948,9 @@ HTML = r"""<!DOCTYPE html>
     </main>
 
     <footer>
+      <button class="jump-btn" id="jumpBtn" type="button">↓ Jump to latest</button>
       <div class="foot-inner">
+        <div class="live-hud" id="liveHud"><span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span class="hud-pulse"></span><span id="hudText">Running…</span></span><span id="hudMeta"></span></div>
         <div class="params-panel" id="paramsPanel">
           <div class="params-grid">
             <div class="param-item">
@@ -2076,6 +2133,16 @@ function headers(extra = {}) {
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function renderMarkdownTables(html) {
+  return html.replace(/(?:^|\n)(\|.+\|\n\|[\s:|-]+\|\n(?:\|.+\|\n?)+)/g, (match) => {
+    const lines = match.trim().split('\n').filter(Boolean);
+    if (lines.length < 2) return match;
+    const cells = (ln) => ln.replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+    const head = cells(lines[0]).map(c => `<th>${c}</th>`).join('');
+    const body = lines.slice(2).map(ln => `<tr>${cells(ln).map(c => `<td>${c}</td>`).join('')}</tr>`).join('');
+    return `\n<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>\n`;
+  });
+}
 function renderRich(text) {
   const clean = String(text || '')
     .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
@@ -2089,12 +2156,31 @@ function renderRich(text) {
       if (m) return `<div class="code-wrap"><div class="code-hdr"><span>${esc(m[1] || 'code')}</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div><pre>${esc(m[2] || '')}</pre></div>`;
     }
     let h = esc(part);
+    h = renderMarkdownTables(h);
+    h = h.replace(/^---+\s*$/gm, '<hr>');
     h = h.replace(/^### (.+)$/gm, '<h3>$1</h3>');
     h = h.replace(/^## (.+)$/gm, '<h2>$1</h2>');
     h = h.replace(/^# (.+)$/gm, '<h1>$1</h1>');
+    h = h.replace(/^&gt;\s?(.*)$/gm, '<blockquote>$1</blockquote>');
+    h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
     h = h.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+    h = h.replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+    h = h.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<i>$2</i>');
     h = h.replace(/`([^`\n]+)`/g, '<code class="inline">$1</code>');
-    return h;
+    h = h.replace(/(?:^(?:- |\* ).+(?:\n|$))+/gm, (blk) => {
+      const items = blk.trim().split('\n').map(l => `<li>${l.replace(/^[-*]\s+/, '')}</li>`).join('');
+      return `<ul>${items}</ul>`;
+    });
+    h = h.replace(/(?:^\d+\.\s+.+(?:\n|$))+/gm, (blk) => {
+      const items = blk.trim().split('\n').map(l => `<li>${l.replace(/^\d+\.\s+/, '')}</li>`).join('');
+      return `<ol>${items}</ol>`;
+    });
+    // Convert remaining paragraph/line breaks cleanly (no giant gaps around block elements)
+    const blocks = h.split(/\n{2,}/).map(seg => seg.trim()).filter(Boolean);
+    return blocks.map(seg => {
+      if (/^<(?:h[1-3]|table|ul|ol|blockquote|hr|div)/i.test(seg)) return seg;
+      return `<p>${seg.replace(/\n/g, '<br>')}</p>`;
+    }).join('');
   }).join('');
 }
 window.copyCode = function(btn) {
@@ -2102,7 +2188,37 @@ window.copyCode = function(btn) {
   if (!pre) return;
   navigator.clipboard?.writeText(pre.textContent).then(() => { btn.textContent = 'Copied'; setTimeout(() => btn.textContent = 'Copy', 1200); }).catch(() => {});
 };
-function scrollBottom() { chatEl.scrollTop = chatEl.scrollHeight; }
+window.copyText = function(btn) {
+  const raw = btn.dataset.raw || '';
+  navigator.clipboard?.writeText(raw).then(() => { btn.textContent = 'Copied'; setTimeout(() => btn.textContent = 'Copy', 1200); }).catch(() => {});
+};
+const jumpBtn = document.getElementById('jumpBtn');
+const liveHud = document.getElementById('liveHud');
+const hudText = document.getElementById('hudText');
+const hudMeta = document.getElementById('hudMeta');
+let userPinnedUp = false;
+function isNearBottom() {
+  return (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 140;
+}
+chatEl.addEventListener('scroll', () => {
+  userPinnedUp = !isNearBottom();
+  if (jumpBtn) jumpBtn.classList.toggle('show', userPinnedUp && chatEl.scrollHeight > chatEl.clientHeight + 200);
+}, { passive: true });
+if (jumpBtn) jumpBtn.addEventListener('click', () => { userPinnedUp = false; chatEl.scrollTop = chatEl.scrollHeight; jumpBtn.classList.remove('show'); });
+function scrollBottom(force = false) {
+  if (force || !userPinnedUp) {
+    chatEl.scrollTop = chatEl.scrollHeight;
+    userPinnedUp = false;
+    if (jumpBtn) jumpBtn.classList.remove('show');
+  }
+}
+function updateHud(text, meta = '') {
+  if (!liveHud) return;
+  if (!text) { liveHud.classList.remove('show'); return; }
+  liveHud.classList.add('show');
+  hudText.textContent = text;
+  hudMeta.textContent = meta;
+}
 function toolIcon(n) {
   return {
     run_command: '>_', read_file: '📄', write_file: '✏️', append_file: '➕', edit_file: '🛠',
@@ -2206,13 +2322,29 @@ async function openFilesDrawer(relPath = '.') {
     if (d.type === 'file') {
       drawerTitle.textContent = d.name;
       drawerBody.innerHTML = `
-        <div style="display:flex;gap:6px;"><button class="icon-btn" onclick="openFilesDrawer('${esc(d.parent)}')">← Back</button><button class="icon-btn" onclick="navigator.clipboard?.writeText('${esc(d.path)}');toast('Path copied')">Copy Path</button></div>
+        <div style="display:flex;gap:6px;"><button class="icon-btn" id="fileBackBtn">← Back</button><button class="icon-btn" id="fileCopyBtn">Copy Path</button></div>
         <div class="file-preview">${esc(d.content)}</div>`;
+      document.getElementById('fileBackBtn').onclick = () => openFilesDrawer(d.parent);
+      document.getElementById('fileCopyBtn').onclick = () => { navigator.clipboard?.writeText(d.path); toast('Path copied'); };
     } else {
       drawerTitle.textContent = `Files: ${d.rel || '.'}`;
-      let html = d.rel && d.rel !== '.' ? `<div class="file-row" onclick="openFilesDrawer('${esc(d.parent)}')"><span>📁 ..</span><span style="color:var(--muted)">up</span></div>` : '';
-      html += (d.entries || []).map(e => `<div class="file-row" onclick="openFilesDrawer('${esc(e.rel)}')"><span>${e.dir ? '📁' : '📄'} ${esc(e.name)}</span><span style="color:var(--muted)">${e.dir ? 'dir' : e.size + ' B'}</span></div>`).join('');
-      drawerBody.innerHTML = html || '<div style="color:var(--muted);font-size:var(--fs-sm)">Empty directory.</div>';
+      drawerBody.innerHTML = '';
+      if (d.rel && d.rel !== '.') {
+        const up = document.createElement('div'); up.className = 'file-row';
+        up.innerHTML = '<span>📁 ..</span><span style="color:var(--muted)">up</span>';
+        up.onclick = () => openFilesDrawer(d.parent);
+        drawerBody.appendChild(up);
+      }
+      const list = d.entries || [];
+      if (!list.length && (!d.rel || d.rel === '.')) {
+        drawerBody.innerHTML = '<div style="color:var(--muted);font-size:var(--fs-sm)">Empty directory.</div>';
+      }
+      for (const e of list) {
+        const row = document.createElement('div'); row.className = 'file-row';
+        row.innerHTML = `<span>${e.dir ? '📁' : '📄'} ${esc(e.name)}</span><span style="color:var(--muted)">${e.dir ? 'dir' : e.size + ' B'}</span>`;
+        row.onclick = () => openFilesDrawer(e.rel);
+        drawerBody.appendChild(row);
+      }
     }
   } catch (e) { drawerBody.innerHTML = `<div style="color:var(--bad)">${esc(e.message)}</div>`; }
 }
@@ -2476,22 +2608,53 @@ function createRunView(container, maxSteps) {
     stepContent = ''; stepReason = ''; stepT0 = null; stepTok = 0; scrollBottom();
   };
 
-  const paintStep = (done = false) => {
+  let paintRaf = null, hudStep = 0, hudPlan = '', hudTeam = '';
+  const paintStepNow = (done = false) => {
     if (!stepBubble) return;
     if (stepReason) { stepThink.style.display = ''; stepThink.querySelector('summary').textContent = done ? 'Thought' : 'Thinking…'; stepThink.querySelector('.think-body').textContent = stepReason; }
     const html = renderRich(stepContent);
     if (!html && done && (stepContent.includes('<tool_call>') || stepContent.includes('<function='))) stepBubble.style.display = 'none';
-    else { stepBubble.style.display = ''; stepBubble.innerHTML = html + (done ? '' : '<span class="cursor"></span>'); }
+    else {
+      stepBubble.style.display = '';
+      stepBubble.innerHTML = html + (done ? '' : '<span class="cursor"></span>');
+      if (done && html) {
+        const acts = document.createElement('div'); acts.className = 'bubble-actions';
+        const cb = document.createElement('button'); cb.className = 'bubble-act'; cb.textContent = 'Copy';
+        cb.onclick = () => { navigator.clipboard?.writeText(stepContent).then(() => { cb.textContent = 'Copied'; setTimeout(() => cb.textContent = 'Copy', 1200); }).catch(() => {}); };
+        acts.appendChild(cb); stepBubble.appendChild(acts);
+      }
+    }
     scrollBottom();
+  };
+  const paintStep = (done = false) => {
+    if (done) {
+      if (paintRaf) { cancelAnimationFrame(paintRaf); paintRaf = null; }
+      paintStepNow(true);
+      return;
+    }
+    if (!paintRaf) {
+      paintRaf = requestAnimationFrame(() => { paintRaf = null; paintStepNow(false); });
+    }
   };
 
   const applyEvent = (ev, isReplay = false) => {
+    const replay = isReplay || ev.replay === true;
     if (ev.type === 'run_start') {
       state.runId = ev.run_id;
     } else if (ev.type === 'plan') {
       renderPlan(ev.plan);
+      if (ev.plan && Array.isArray(ev.plan.steps)) {
+        const d = ev.plan.steps.filter(s => s.status === 'done').length;
+        hudPlan = `Plan ${d}/${ev.plan.steps.length}`;
+        updateHud(`Step ${hudStep || 1} · ${hudPlan}${hudTeam ? ' · ' + hudTeam : ''}`, liveSpeedEl.textContent);
+      }
     } else if (ev.type === 'team_update') {
       renderTeam(ev.agents);
+      if (Array.isArray(ev.agents) && ev.agents.length) {
+        const d = ev.agents.filter(a => a.status === 'done').length;
+        hudTeam = `Team ${d}/${ev.agents.length}`;
+        updateHud(`Step ${hudStep || 1}${hudPlan ? ' · ' + hudPlan : ''} · ${hudTeam}`, liveSpeedEl.textContent);
+      }
     } else if (ev.type === 'compact') {
       const note = document.createElement('div'); note.className = 'sub-note';
       note.textContent = `🧹 Auto-compacted earlier context (${ev.before_k}K → ${ev.after_k}K chars) to keep speed high.`;
@@ -2511,23 +2674,28 @@ function createRunView(container, maxSteps) {
         }
       }
     } else if (ev.type === 'step_start') {
+      hudStep = ev.step || 1;
       ensureBubble(ev.step);
-      if (!isReplay) liveSpeedEl.textContent = window.innerWidth <= 640 ? `s${ev.step}` : `step ${ev.step}…`;
+      updateHud(`Step ${hudStep}${hudPlan ? ' · ' + hudPlan : ''}${hudTeam ? ' · ' + hudTeam : ''}`, replay ? 'syncing…' : liveSpeedEl.textContent);
+      if (!replay) liveSpeedEl.textContent = window.innerWidth <= 640 ? `s${ev.step}` : `step ${ev.step}…`;
     } else if (ev.type === 'delta') {
       stopPrefillTimer();
       if (!stepBubble) ensureBubble(ev.step || 1);
       if (stepT0 === null) stepT0 = performance.now();
       if (ev.kind === 'reasoning') stepReason += ev.text; else stepContent += ev.text;
       stepTok = Math.max(stepTok + 1, Math.round((stepContent.length + stepReason.length) / 3.8));
-      if (!isReplay) {
+      if (!replay) {
         const eg = (performance.now() - stepT0) / 1000;
-        if (eg > 0.25) liveSpeedEl.textContent = `${(stepTok / eg).toFixed(1)} tok/s`;
+        if (eg >= 0.45) {
+          const est = stepTok / eg;
+          if (est >= 0.5 && est <= 120) liveSpeedEl.textContent = `${est.toFixed(1)} tok/s`;
+        }
       }
-      paintStep(false);
+      paintStep(replay ? true : false);
     } else if (ev.type === 'step_end') {
       stopPrefillTimer();
       paintStep(true);
-      if (ev.tok_s > 0) liveSpeedEl.textContent = `${ev.tok_s.toFixed(1)} tok/s`;
+      if (ev.tok_s > 0 && ev.tok_s <= 200) liveSpeedEl.textContent = `${ev.tok_s.toFixed(1)} tok/s`;
       if (ev.final) finalReply = stepContent;
     } else if (ev.type === 'subagent') {
       const note = document.createElement('div'); note.className = 'sub-note';
@@ -2540,10 +2708,17 @@ function createRunView(container, maxSteps) {
       if (toolCards[ev.call_id]) return;
       const card = document.createElement('div'); card.className = 'tool-card ' + (ev.needs_approval ? 'await' : '');
       card.innerHTML =
-        `<div class="tool-top"><div class="tool-name">${toolIcon(ev.name)} ${esc(ev.name)}</div><span class="tool-state ${ev.needs_approval ? 'await' : 'run'}">${ev.needs_approval ? 'Confirm' : 'Running…'}</span></div>` +
+        `<div class="tool-top"><div class="tool-name">${toolIcon(ev.name)} ${esc(ev.name)}<span class="tool-chev">▾</span></div><span class="tool-state ${ev.needs_approval ? 'await' : 'run'}">${ev.needs_approval ? 'Confirm' : 'Running…'}</span></div>` +
         `<div class="tool-cmd">${esc(toolSummary(ev.name, ev.args))}</div>` +
         (ev.needs_approval ? `<div class="approve-bar"><button class="btn-allow" onclick="sendApproval('${ev.run_id}','${ev.call_id}',true,this)">Allow</button><button class="btn-deny" onclick="sendApproval('${ev.run_id}','${ev.call_id}',false,this)">Deny</button></div>` : '') +
         `<div class="tool-out" style="display:none"></div>`;
+      card.querySelector('.tool-top').addEventListener('click', () => {
+        const out = card.querySelector('.tool-out');
+        if (!out || out.style.display === 'none') return;
+        card.classList.toggle('collapsed');
+        const ch = card.querySelector('.tool-chev');
+        if (ch) ch.textContent = card.classList.contains('collapsed') ? '▸' : '▾';
+      });
       container.appendChild(card); toolCards[ev.call_id] = card; scrollBottom();
     } else if (ev.type === 'tool_running') {
       const c = toolCards[ev.call_id];
@@ -2559,7 +2734,7 @@ function createRunView(container, maxSteps) {
       }
       scrollBottom();
     } else if (ev.type === 'done') {
-      stopPrefillTimer(); paintStep(true);
+      stopPrefillTimer(); paintStep(true); updateHud('');
       if (!statsAdded) {
         statsAdded = true;
         const badgeHtml = ev.stopped
@@ -2572,7 +2747,7 @@ function createRunView(container, maxSteps) {
       if (finalReply && !msgPushed) { msgPushed = true; state.messages.push({ role: 'assistant', content: finalReply }); }
       finalized = true; state.lastCompletedRunId = state.runId; scrollBottom();
     } else if (ev.type === 'error') {
-      stopPrefillTimer(); paintStep(true);
+      stopPrefillTimer(); paintStep(true); updateHud('');
       const d = document.createElement('div'); d.className = 'bubble'; d.innerHTML = `<span style="color:var(--bad)">Error: ${esc(ev.message)}</span>`; container.appendChild(d);
       finalized = true; state.lastCompletedRunId = state.runId; scrollBottom();
     }
@@ -2581,8 +2756,8 @@ function createRunView(container, maxSteps) {
   return {
     applyEvent,
     get finalized() { return finalized; },
-    markStopped() { stopPrefillTimer(); paintStep(true); if (!statsAdded) { statsAdded = true; statsEl.innerHTML = '<span class="pill warn">stopped</span>'; container.appendChild(statsEl); } finalized = true; state.lastCompletedRunId = state.runId; },
-    markLost(msg) { stopPrefillTimer(); paintStep(true); const d = document.createElement('div'); d.className = 'bubble'; d.innerHTML = `<span style="color:var(--warn)">${esc(msg)}</span>`; container.appendChild(d); finalized = true; },
+    markStopped() { stopPrefillTimer(); paintStep(true); updateHud(''); if (!statsAdded) { statsAdded = true; statsEl.innerHTML = '<span class="pill warn">stopped</span>'; container.appendChild(statsEl); } finalized = true; state.lastCompletedRunId = state.runId; },
+    markLost(msg) { stopPrefillTimer(); paintStep(true); updateHud(''); const d = document.createElement('div'); d.className = 'bubble'; d.innerHTML = `<span style="color:var(--warn)">${esc(msg)}</span>`; container.appendChild(d); finalized = true; },
   };
 }
 
@@ -2672,7 +2847,15 @@ async function tryResumeActiveRun() {
     if (emptyEl) emptyEl.style.display = 'none';
     if (state.messages.length === 0 && Array.isArray(active.messages) && active.messages.length) {
       state.messages = active.messages.slice();
-      for (const m of active.messages) if (m.role === 'user') addUser(m.content || '');
+      for (const m of active.messages) {
+        if (m.role === 'user') addUser(m.content || '');
+        else if (m.role === 'assistant' && m.content) {
+          const w = document.createElement('div'); w.className = 'msg assistant';
+          const b = document.createElement('div'); b.className = 'bubble'; b.innerHTML = renderRich(m.content || '');
+          w.appendChild(b); chatEl.appendChild(w);
+        }
+      }
+      scrollBottom(true);
     }
     if (active.workspace && [...wsSel.options].some(o => o.value === active.workspace)) wsSel.value = active.workspace;
     const container = document.createElement('div'); container.className = 'msg assistant';
@@ -2835,7 +3018,7 @@ class Handler(BaseHTTPRequestHandler):
                     d["bg_tasks"] = sum(1 for t in SESSIONS.list_bg() if t["status"] == "running")
                     d["active_agent"] = SESSIONS.has_active_run()
                     d["autoperf"] = AUTOPERF_STATE_FILE.read_text(encoding="utf-8").strip().split()[0] if AUTOPERF_STATE_FILE.is_file() else ""
-                    d["version"] = "4.0"
+                    d["version"] = "4.1"
                     self._send_bytes(r.status, json.dumps(d).encode(), "application/json")
             except urllib.error.HTTPError as e:
                 self._send_bytes(e.code, e.read(), "application/json")
@@ -2997,12 +3180,20 @@ class Handler(BaseHTTPRequestHandler):
         cursor = since_idx
         try:
             self._start_sse()
+            first_batch = True
             while True:
                 evs, done = SESSIONS.get_events_since(run["run_id"], cursor)
                 if evs is None:
                     break
+                mark_replay = first_batch and len(evs) > 1
+                first_batch = False
                 for ev in evs:
-                    self._emit(ev)
+                    if mark_replay:
+                        ev_out = dict(ev)
+                        ev_out["replay"] = True
+                        self._emit(ev_out)
+                    else:
+                        self._emit(ev)
                     cursor = max(cursor, ev.get("idx", cursor) + 1)
                 if done:
                     self.wfile.write(b"data: [DONE]\n\n")
@@ -3047,17 +3238,31 @@ class Handler(BaseHTTPRequestHandler):
                 convo.append(item)
                 saved_msgs.append(item)
 
+        # Carry over unfinished plan state if continuing in the same session
+        prev_plan = None
+        if SESSIONS.last_run_id:
+            p_cand = SESSIONS.get_plan(SESSIONS.last_run_id)
+            if p_cand and isinstance(p_cand.get("steps"), list):
+                if any(s.get("status") not in ("done", "skipped") for s in p_cand["steps"]):
+                    prev_plan = p_cand
+
         run_id = "run-" + uuid.uuid4().hex[:10]
         client_ip = self.client_address[0]
         run_info = SESSIONS.start_run(run_id, workspace=workspace, approval=approval, max_steps=max_steps, messages=saved_msgs, client_ip=client_ip)
         cancel_ev = run_info["cancel"]
-        log_event(f"AGENT START {run_id} from={client_ip} steps={'INDEFINITE' if max_steps == 0 else max_steps} verify={auto_verify} team={auto_team} effort={effort} approval={approval} ws={workspace} prompt={last_user[:100]!r}")
+        log_event(f"AGENT START {run_id} from={client_ip} steps={'INDEFINITE' if max_steps == 0 else max_steps} verify={auto_verify} team={auto_team} carry_plan={bool(prev_plan)} effort={effort} approval={approval} ws={workspace} prompt={last_user[:100]!r}")
 
         def worker():
             t_run = time.perf_counter()
             emit = lambda ev: SESSIONS.emit(run_id, ev)
             try:
                 emit({"type": "run_start", "run_id": run_id, "workspace": workspace, "max_steps": max_steps})
+                if prev_plan:
+                    convo.append({
+                        "role": "user",
+                        "content": "[CARRIED OVER UNFINISHED PLAN FROM PREVIOUS TURN — keep executing remaining steps until all are done/skipped]:\n" + json.dumps(prev_plan, ensure_ascii=False),
+                    })
+                    emit({"type": "plan", "plan": prev_plan})
                 if not SESSIONS.agent_lock.acquire(blocking=False):
                     emit({"type": "subagent", "status": "tool", "step": 0, "tool": "queued (waiting for previous run)", "ok": True})
                     SESSIONS.agent_lock.acquire()
@@ -3356,7 +3561,7 @@ def run_agent_loop(run_id, cancel_ev, convo, workspace, approval, max_tokens, ma
 
 def main():
     srv = QuietThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
-    log_event(f"Qwen 4 Studio v4.0 listening on http://{LISTEN_HOST}:{LISTEN_PORT} -> {UPSTREAM} (ws={DEFAULT_WORKSPACE}, indefinite=ON, completion_gate=ON, qa_critic=ON, n_agents=ON, concurrency={AGENT_CONCURRENCY}, depth={MAX_SUBAGENT_DEPTH})")
+    log_event(f"Qwen 4 Studio v4.1 listening on http://{LISTEN_HOST}:{LISTEN_PORT} -> {UPSTREAM} (ws={DEFAULT_WORKSPACE}, indefinite=ON, completion_gate=ON, qa_critic=ON, n_agents=ON, concurrency={AGENT_CONCURRENCY}, depth={MAX_SUBAGENT_DEPTH})")
     srv.serve_forever()
 
 
